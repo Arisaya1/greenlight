@@ -50,7 +50,7 @@ If the driver refuses the float buffer, the pipeline notices, logs it, and stays
 
 **Linux (Bazzite, Steam Deck desktop mode):** HDR has to reach the compositor over Wayland with the `wp_color_management_v1` protocol. KDE Plasma 6 supports it, and Chromium 150 has a client for it (`WaylandWpColorManagerV1`). With the Linux checkbox on (or `--native-hdr`), and a Wayland socket present, the app starts with `--ozone-platform=wayland --enable-features=WaylandWpColorManagerV1`. Turn on HDR in KDE's display settings and pick Auto. Without a Wayland socket it logs that and stays on X11.
 
-The Flatpak manifest now grants `--socket=wayland` for this. To keep everyone else exactly where they were, the app forces `--ozone-platform=x11` inside the Flatpak unless the option is on.
+The Flatpak manifest now grants `--socket=wayland` for this. To keep everyone else exactly where they were, the app forces `--ozone-platform=x11` inside the Flatpak unless the option is on. That's also why the manifest uses `--socket=x11` rather than `--socket=fallback-x11`: next to a Wayland socket, `fallback-x11` withholds X11 on Wayland sessions, which would leave the forced X11 backend with no display.
 
 **Steam Deck Game Mode:** gamescope runs apps through Xwayland. There's no HDR path for a Chromium app there, so Auto uses pseudo-HDR. That works well on the OLED Deck.
 

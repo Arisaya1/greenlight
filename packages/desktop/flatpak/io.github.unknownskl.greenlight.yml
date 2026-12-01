@@ -10,7 +10,9 @@ command: run.sh
 separate-locales: false
 finish-args:
   - --share=ipc
-  - --socket=fallback-x11
+  # Plain x11, not fallback-x11: with a wayland socket present, fallback-x11 drops X11
+  # access on Wayland sessions, but the app runs on X11 (--ozone-platform=x11) by default.
+  - --socket=x11
   # Only used when "Native HDR on Linux (Wayland)" is enabled; the app stays on X11 otherwise
   - --socket=wayland
   - --socket=pulseaudio
