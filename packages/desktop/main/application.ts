@@ -107,19 +107,20 @@ export default class Application {
         const socket = display ? (nodePath.isAbsolute(display) ? display : (runtimeDir ? nodePath.join(runtimeDir, display) : '')) : ''
         const haveWayland = socket !== '' && fs.existsSync(socket)
 
+        // Electron picks the ozone platform (X11/Wayland) before this code runs, so an
+        // appended --ozone-platform only reaches child processes and splits the browser
+        // and GPU process across display servers (no window). The Flatpak launcher
+        // (run.sh) chooses the platform instead; elsewhere Electron's auto pick applies.
+        if(process.env.FLATPAK_ID !== undefined){
+            console.log(__filename+'[configureLinuxHdr()] Flatpak: display backend chosen by the launcher (native HDR wanted: '+wanted+')')
+            return
+        }
+
         if(wanted && haveWayland){
-            console.log(__filename+'[configureLinuxHdr()] Native HDR: using Wayland with color management ('+socket+')')
-            ElectronApp.commandLine.appendSwitch('ozone-platform', 'wayland')
+            console.log(__filename+'[configureLinuxHdr()] Native HDR: enabling Wayland color management ('+socket+')')
             ElectronApp.commandLine.appendSwitch('enable-features', 'WaylandWpColorManagerV1')
-        } else {
-            if(wanted){
-                console.log(__filename+'[configureLinuxHdr()] Native HDR requested but no Wayland socket found; staying on X11 (pseudo-HDR still works)')
-            }
-            // The Flatpak now holds a Wayland socket for the option above. Keep everyone
-            // else on X11 like before, so nothing changes unless they opt in.
-            if(process.env.FLATPAK_ID !== undefined){
-                ElectronApp.commandLine.appendSwitch('ozone-platform', 'x11')
-            }
+        } else if(wanted){
+            console.log(__filename+'[configureLinuxHdr()] Native HDR requested but no Wayland socket found; staying on X11 (pseudo-HDR still works)')
         }
     }
 

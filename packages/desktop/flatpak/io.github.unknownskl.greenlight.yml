@@ -79,4 +79,23 @@ modules:
           - export LD_LIBRARY_PATH=/app/extralib:${LD_LIBRARY_PATH}
           - echo runtime LD_LIBRARY_PATH = $LD_LIBRARY_PATH
           - echo runtime ARCH = $(uname -m)-$(uname -s | tr '[:upper:]' '[:lower:]')
+          # Pick the display backend here: Electron chooses it before the app's JS runs,
+          # so app.commandLine can't change it. X11 unless native HDR (Wayland) is opted in.
+          - |
+            WANT_HDR=0
+            if grep -Eqs '"video_hdr_wayland"[[:space:]]*:[[:space:]]*true' "${XDG_CONFIG_HOME:-$HOME/.config}"/*/config.json; then WANT_HDR=1; fi
+            case " $* " in *" --native-hdr "*) WANT_HDR=1;; esac
+            case " $* " in *" --no-native-hdr "*) WANT_HDR=0;; esac
+            WL="${WAYLAND_DISPLAY:-}"
+            case "$WL" in /*) ;; ?*) WL="${XDG_RUNTIME_DIR}/$WL";; esac
+            HAVE_WL=0
+            if [ -n "$WL" ] && [ -S "$WL" ]; then HAVE_WL=1; fi
+            if [ "$HAVE_WL" = 1 ] && { [ -z "${DISPLAY:-}" ] || { [ "$WANT_HDR" = 1 ] && [ "${XDG_CURRENT_DESKTOP:-}" != "gamescope" ]; }; }; then
+              echo "runtime display = wayland (native HDR: $WANT_HDR)"
+              if [ "$WANT_HDR" = 1 ]; then set -- --enable-features=WaylandWpColorManagerV1 "$@"; fi
+              set -- --ozone-platform=wayland "$@"
+            else
+              echo "runtime display = x11"
+              set -- --ozone-platform=x11 "$@"
+            fi
           - zypak-wrapper.sh /app/main/greenlight-desktop "$@"
