@@ -1,5 +1,5 @@
 import React from 'react'
-import { HdrSettings, HDR_PRESETS, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, canvasHdrSupported } from '../../lib/hdr/hdr'
+import { HdrSettings, HDR_PRESETS, DEFAULT_HDR, PATTERN, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, canvasHdrSupported } from '../../lib/hdr/hdr'
 import { VideoPipeline } from './usevideopipeline'
 import { useSettings } from '../../context/userContext'
 
@@ -39,6 +39,28 @@ export function hdrStatusText(status: VideoPipeline['status'], hdr: HdrSettings)
     return `${out} — ${status.hdrReason}. Display: ${status.displayHdr ? 'HDR' : 'SDR'}.`
 }
 
+// Labels drawn over the calibration pattern (the pattern itself is in the shader).
+function PatternLabels({ native }: { native: boolean }) {
+    const colW = (PATTERN.x1 - PATTERN.x0) / PATTERN.cols
+    const row = (y: number, labels: string[], title: string) => (
+        <React.Fragment>
+            <div className="hdr_pattern_title" style={{ top: `calc(${y * 100}% - 30px)`, left: `${PATTERN.x0 * 100}%` }}>{title}</div>
+            {labels.map((l, i) => (
+                <div key={i} className="hdr_pattern_label" style={{ top: `calc(${y * 100}% - 14px)`, left: `${(PATTERN.x0 + colW * i) * 100}%`, width: `${colW * 100}%` }}>{l}</div>
+            ))}
+        </React.Fragment>
+    )
+    return (
+        <div id="component_hdr_pattern_labels">
+            {native
+                ? row(PATTERN.peakRow[0], PATTERN.peakNits.map(n => n + ' nits'), 'Peak: set "Display peak" to the brightest tile whose inner square you can still see')
+                : row(PATTERN.peakRow[0], PATTERN.whiteSteps.map(v => Math.round(v * 100) + '%'), 'Near white: every inner square should stay visible (lower Highlight boost if not)')}
+            {row(PATTERN.blackRow[0], PATTERN.blackSteps.map(v => Math.round(v * 100) + '%'), 'Near black: 0% should be true black, 2% just visible (adjust Black crush)')}
+            {row(PATTERN.rampRow[0], ['0%', '', '', '', '', '', '', '100%'], 'Grey ramp: smooth, no bands or flat ends')}
+        </div>
+    )
+}
+
 // Settings panel for HDR output. The pipeline itself lives in useVideoPipeline.
 export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; onClose: () => void; pipeline: VideoPipeline }) {
     const { hdr, status, updateHdr: update } = pipeline
@@ -51,8 +73,13 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
     const off = hdr.mode === 'off'
     const pct = (v: number) => Math.round(v * 100) + '%'
 
-    if (!open) return null
+    const nits = (v: number) => Math.round(v) + ' nits'
+    const patternOn = hdr.testPattern && !off
+
+    if (!open) return patternOn ? <PatternLabels native={!!nativeOut} /> : null
     return (
+        <React.Fragment>
+        {patternOn && <PatternLabels native={!!nativeOut} />}
         <div id="component_hdr_menu" onKeyDown={e => e.stopPropagation()} onKeyUp={e => e.stopPropagation()}>
             <div className="upscaler_head">
                 <strong>HDR</strong>
@@ -82,9 +109,9 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
                     </div>
 
                     {showNative && (
-                        <Slider label="Peak brightness" value={hdr.peak} min={1} max={10} step={0.1} def={4}
-                            fmt={v => hdr.signal === 'pq' ? `${Math.round(v * hdr.paperWhite)} nits` : `${v.toFixed(1)}× SDR white`}
-                            title="How bright the brightest highlights get in native HDR. The display caps it at its own peak."
+                        <Slider label="Highlight peak" value={hdr.peak} min={1} max={10} step={0.1} def={4}
+                            fmt={v => `${v.toFixed(1)}× · ${nits(v * hdr.paperWhite)}`}
+                            title="How bright the brightest highlights get, as a multiple of paper white. Above Display peak they roll off smoothly instead of clipping."
                             onChange={v => update({ peak: v })} />
                     )}
                     {showPseudo && (
@@ -129,15 +156,44 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
                                         <button className={hdr.signal === 'scrgb' ? 'on' : ''} onClick={() => update({ signal: 'scrgb' })}>scRGB (OS white)</button>
                                         <button className={hdr.signal === 'pq' ? 'on' : ''} onClick={() => update({ signal: 'pq' })}>HDR10 PQ</button>
                                     </div>
-                                    {hdr.signal === 'pq' && (
-                                        <Slider label="Paper white" value={hdr.paperWhite} min={80} max={400} step={1} def={203} fmt={v => Math.round(v) + ' nits'}
-                                            title="HDR10: brightness of SDR white (203 nits is the BT.2408 reference)."
-                                            onChange={v => update({ paperWhite: v })} />
-                                    )}
+
                                 </React.Fragment>
                             )}
                         </React.Fragment>
                     )}
+
+                    <div className="upscaler_label hdr_section">Calibration</div>
+                    <label className="upscaler_opt upscaler_check">
+                        <input type="checkbox" checked={hdr.testPattern} onChange={e => update({ testPattern: e.target.checked })} />
+                        <span>Show test pattern<small>Replaces the stream while on. Make the window fullscreen first.</small></span>
+                    </label>
+                    {hdr.testPattern && (
+                        <ol className="hdr_steps">
+                            {showNative && <li>Peak row: set <b>Display peak</b> to the brightest tile whose inner square is still visible.</li>}
+                            {showNative && hdr.signal === 'scrgb' && <li>Set <b>Windows SDR white</b> to match Settings › Display › HDR › &quot;SDR content brightness&quot; (80 + 4 nits per step on most PCs).</li>}
+                            {showNative && <li>Set <b>Paper white</b> to how bright you want normal content (203 nits is the reference, ~100–150 for a dark room).</li>}
+                            <li>Black row: raise <b>Black crush</b> until 0% is fully black, but keep 2% visible.</li>
+                            {showPseudo && <li>White row: lower <b>Highlight boost</b> if inner squares near 100% vanish.</li>}
+                        </ol>
+                    )}
+                    {showNative && (
+                        <React.Fragment>
+                            <Slider label="Display peak" value={hdr.displayPeak} min={200} max={4000} step={10} def={1000} fmt={nits}
+                                title="Your display's real maximum brightness. Highlights roll off into it instead of clipping. Find it with the test pattern."
+                                onChange={v => update({ displayPeak: v })} />
+                            <Slider label="Paper white" value={hdr.paperWhite} min={80} max={400} step={1} def={203} fmt={nits}
+                                title="Brightness of normal (SDR-level) content. 203 nits is the BT.2408 reference."
+                                onChange={v => update({ paperWhite: v })} />
+                            {hdr.signal === 'scrgb' && (
+                                <Slider label="Windows SDR white" value={hdr.osSdrWhite} min={80} max={480} step={1} def={203} fmt={nits}
+                                    title="The OS's SDR white level (Windows: Settings › Display › HDR › SDR content brightness). Lets scRGB output hit exact nits."
+                                    onChange={v => update({ osSdrWhite: v })} />
+                            )}
+                        </React.Fragment>
+                    )}
+                    <button className="hdr_advanced" onClick={() => update({ ...DEFAULT_HDR, mode: hdr.mode })} title="Reset all HDR settings (keeps the mode)">
+                        <i className="fa-solid fa-rotate-left"></i> Reset to defaults
+                    </button>
                 </React.Fragment>
             )}
 
@@ -154,5 +210,6 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
 
             <div className="upscaler_status">{hdrStatusText(status, hdr)}</div>
         </div>
+        </React.Fragment>
     )
 }

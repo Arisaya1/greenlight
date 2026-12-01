@@ -214,6 +214,53 @@ async function run() {
 
     check('no pipeline warnings while switching outputs', warnings.length === 0, warnings.join(' | ').slice(0, 300))
 
+    // 12. calibration: roll-off into the display peak
+    {
+        const u = make({ mode: 'native', signal: 'pq', ...NEUTRAL_HDR, peak: 10, paperWhite: 203, displayPeak: 800 })
+        u.render()
+        const g = greyRow(read(u, true))
+        check('roll-off: brightest highlight lands on display peak (800 nits)', Math.abs(g[255] - pqEnc(800)) < 0.003, `${g[255].toFixed(4)} vs ${pqEnc(800).toFixed(4)}`)
+        check('roll-off: monotonic, no flat clipped run', monotonic(g) && g[250] < g[255] && g[240] < g[250], [200, 230, 240, 250, 254, 255].map(i => g[i].toFixed(4)).join(' ') + ' mono=' + monotonic(g))
+        const mid = pqEnc(203 * Math.pow(128 / 255, 2.2))
+        check('roll-off: mid-tones untouched', Math.abs(g[128] - mid) < 0.003)
+        u.destroy()
+    }
+
+    // 13. calibration: scRGB in absolute nits via the OS SDR white level
+    {
+        const u = make({ mode: 'native', signal: 'scrgb', ...NEUTRAL_HDR, paperWhite: 160, osSdrWhite: 320 })
+        u.render()
+        const g = greyRow(read(u, true))
+        check('scRGB: paper white 160 on a 320-nit OS white = 0.5 linear', Math.abs(g[255] - srgbEnc(0.5)) < 0.004, `${g[255].toFixed(4)} vs ${srgbEnc(0.5).toFixed(4)}`)
+        u.destroy()
+    }
+
+    // 14. calibration pattern
+    {
+        const pw = 400, ph = 200
+        const u = make({ mode: 'native', signal: 'pq', ...NEUTRAL_HDR, testPattern: true })
+        u.outputOverride = [pw, ph]
+        u.render()
+        const gl = gl0(u) as WebGL2RenderingContext
+        const px = (fx: number, fy: number) => {
+            const p = new Float32Array(4)
+            gl.readPixels(Math.floor(fx * pw), Math.floor((1 - fy) * ph), 1, 1, gl.RGBA, gl.FLOAT, p)
+            return p[0]
+        }
+        const colX = (i: number) => 0.04 + (0.92 / 8) * (i + 0.5)
+        const inner = [0, 3, 7].map(i => px(colX(i), 0.25))
+        const outer = px(colX(0) - 0.04, 0.12)
+        check('pattern: peak tiles show raw nits (400/1000/10000) on a 10000-nit surround',
+            Math.abs(inner[0] - pqEnc(400)) < 0.003 && Math.abs(inner[1] - pqEnc(1000)) < 0.003 && Math.abs(inner[2] - 1) < 0.003 && Math.abs(outer - 1) < 0.003,
+            inner.map(v => v.toFixed(3)).join(',') + ' surround ' + outer.toFixed(3))
+        const blacks = [0, 1, 7].map(i => px(colX(i), 0.56))
+        check('pattern: near-black steps rise from 0', blacks[0] < 0.001 && blacks[1] > blacks[0] && blacks[2] > blacks[1], blacks.map(v => v.toFixed(4)).join(','))
+        u.applyHdr({ ...DEFAULT_HDR, mode: 'native', signal: 'pq', testPattern: false })
+        const after = px(0.5, 0.5)
+        check('pattern off: back to the stream', Math.abs(after - px(0.5, 0.5)) < 1e-6 && u.status.hdrOut === OUT_PQ)
+        u.destroy()
+    }
+
     // 10. settings sanitising
     {
         const c = clampHdr({ ...DEFAULT_HDR, peak: 99, knee: -1, mode: 'bogus' as any, vibrance: NaN })

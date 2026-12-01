@@ -216,6 +216,37 @@ div#component_hdr_menu .hdr_advanced {
     cursor: pointer;
     font-size: 13px;
 }
+div#component_hdr_menu .hdr_section {
+    margin-top: 18px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+div#component_hdr_menu .hdr_steps {
+    margin: 6px 0 4px;
+    padding-left: 18px;
+    font-size: 12px;
+    line-height: 1.45;
+    opacity: 0.8;
+}
+div#component_hdr_pattern_labels {
+    position: fixed;
+    inset: 0;
+    z-index: 98;
+    pointer-events: none;
+    font-size: 12px;
+    font-family: monospace;
+}
+div#component_hdr_pattern_labels .hdr_pattern_label {
+    position: absolute;
+    text-align: center;
+    color: #9a9a9a;
+}
+div#component_hdr_pattern_labels .hdr_pattern_title {
+    position: absolute;
+    color: #cfcfcf;
+    font-family: sans-serif;
+    font-size: 13px;
+}
 div#component_upscaler_stats {
     z-index: 97;
     position: fixed;

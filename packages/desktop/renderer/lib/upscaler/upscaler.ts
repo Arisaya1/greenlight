@@ -73,6 +73,8 @@ uniform vec4 rect;
 uniform int useLuma;
 uniform int catmull;
 out vec4 o;
+uniform int hdrShowPattern;
+uniform vec2 canvasSize;
 ${HDR_GLSL}
 float lumaCatmull(sampler2D luma, vec2 lumaSize, vec2 uv) {
     vec2 p = uv * lumaSize - 0.5;
@@ -98,6 +100,10 @@ float lumaCatmull(sampler2D luma, vec2 lumaSize, vec2 uv) {
     return r;
 }
 void main() {
+    if (hdrShowPattern == 1 && hdrOut != 0) {
+        o = vec4(hdrPattern(vec2(gl_FragCoord.x / canvasSize.x, 1.0 - gl_FragCoord.y / canvasSize.y)), 1.0);
+        return;
+    }
     vec2 uv = (gl_FragCoord.xy - rect.xy) / rect.zw;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
     uv.y = 1.0 - uv.y;
@@ -597,6 +603,10 @@ export class Upscaler {
         gl.uniform1f(cp.loc.hdrVib, h.vibrance)
         gl.uniform1f(cp.loc.hdrReserve, out === OUT_PSEUDO ? h.reserve : 1)
         gl.uniform1f(cp.loc.hdrPaper, h.paperWhite)
+        gl.uniform1f(cp.loc.hdrOsWhite, h.osSdrWhite)
+        gl.uniform1f(cp.loc.hdrDispPeak, h.displayPeak)
+        gl.uniform1i(cp.loc.hdrShowPattern, h.testPattern ? 1 : 0)
+        gl.uniform2f(cp.loc.canvasSize, cw, ch)
         gl.uniform1i(cp.loc.hdrGamma22, h.gamma22 ? 1 : 0)
         gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, local ? this.blur.tex : null)
         gl.uniform1i(cp.loc.hdrBlur, 3)

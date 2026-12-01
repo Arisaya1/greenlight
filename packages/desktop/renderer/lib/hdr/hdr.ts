@@ -21,8 +21,10 @@ export type HdrSignal = 'scrgb' | 'pq'
 export interface HdrSettings {
     mode: HdrMode
     signal: HdrSignal // native only
-    peak: number // native: brightest highlight, multiple of SDR white (1..10)
-    paperWhite: number // native PQ only: nits for SDR white
+    peak: number // native: brightest highlight, multiple of paper white (1..10)
+    paperWhite: number // native: nits for SDR white (the brightness of normal content)
+    osSdrWhite: number // native scRGB: nits the OS shows SDR white at (Windows "SDR content brightness")
+    displayPeak: number // native: the display's real peak in nits; highlights roll off into it instead of clipping
     boost: number // pseudo: highlight boost before the shoulder (1..3)
     reserve: number // pseudo: brightness reserve, paper white = 1/reserve (1..2)
     knee: number // where highlight expansion starts, 0..1 of the brightest channel (perceptual)
@@ -30,6 +32,7 @@ export interface HdrSettings {
     gamma22: boolean // decode SDR with gamma 2.2 (deeper shadows) instead of the sRGB curve
     localContrast: number // 0..1
     vibrance: number // 0.5..2, 1 = unchanged
+    testPattern: boolean // draw the calibration pattern instead of the stream
 }
 
 export const DEFAULT_HDR: HdrSettings = {
@@ -37,6 +40,8 @@ export const DEFAULT_HDR: HdrSettings = {
     signal: 'scrgb',
     peak: 4,
     paperWhite: 203,
+    osSdrWhite: 203,
+    displayPeak: 1000,
     boost: 1.6,
     reserve: 1,
     knee: 0.7,
@@ -44,14 +49,17 @@ export const DEFAULT_HDR: HdrSettings = {
     gamma22: true,
     localContrast: 0.2,
     vibrance: 1.1,
+    testPattern: false,
 }
 
 // Values that make the pseudo path an exact pass-through (used by tests).
 export const NEUTRAL_HDR: Omit<HdrSettings, 'mode' | 'signal' | 'gamma22'> = {
-    peak: 1, paperWhite: 203, boost: 1, reserve: 1, knee: 0.7, blackCrush: 0, localContrast: 0, vibrance: 1,
+    peak: 1, paperWhite: 203, osSdrWhite: 203, displayPeak: 10000, testPattern: false, boost: 1, reserve: 1, knee: 0.7, blackCrush: 0, localContrast: 0, vibrance: 1,
 }
 
 export const HDR_PRESETS: { id: string; label: string; values: Partial<HdrSettings> }[] = [
+    // closest to the source: modest highlight expansion only, no look changes
+    { id: 'reference', label: 'Reference', values: { peak: 2.5, boost: 1.25, knee: 0.8, localContrast: 0, vibrance: 1, blackCrush: 0, gamma22: true } },
     { id: 'natural', label: 'Natural', values: { peak: 3, boost: 1.4, knee: 0.75, localContrast: 0.1, vibrance: 1.05, blackCrush: 0.01 } },
     { id: 'balanced', label: 'Balanced', values: { peak: 4, boost: 1.6, knee: 0.7, localContrast: 0.2, vibrance: 1.1, blackCrush: 0.015 } },
     { id: 'vivid', label: 'Vivid', values: { peak: 6, boost: 2.2, knee: 0.6, localContrast: 0.35, vibrance: 1.25, blackCrush: 0.025 } },
@@ -66,6 +74,8 @@ export function clampHdr(s: HdrSettings): HdrSettings {
         signal: s.signal === 'pq' ? 'pq' : 'scrgb',
         peak: c(s.peak, 1, 10, DEFAULT_HDR.peak),
         paperWhite: c(s.paperWhite, 80, 400, DEFAULT_HDR.paperWhite),
+        osSdrWhite: c(s.osSdrWhite, 80, 480, DEFAULT_HDR.osSdrWhite),
+        displayPeak: c(s.displayPeak, 200, 10000, DEFAULT_HDR.displayPeak),
         boost: c(s.boost, 1, 3, DEFAULT_HDR.boost),
         reserve: c(s.reserve, 1, 2, DEFAULT_HDR.reserve),
         knee: c(s.knee, 0.3, 0.95, DEFAULT_HDR.knee),
@@ -73,6 +83,7 @@ export function clampHdr(s: HdrSettings): HdrSettings {
         gamma22: s.gamma22 !== false,
         localContrast: c(s.localContrast, 0, 1, DEFAULT_HDR.localContrast),
         vibrance: c(s.vibrance, 0.5, 2, DEFAULT_HDR.vibrance),
+        testPattern: s.testPattern === true,
     }
 }
 
@@ -125,6 +136,18 @@ export function resolveOutput(s: HdrSettings, floatCtx: boolean, displayHdr: boo
         : { out: OUT_PSEUDO, reason: 'Display is SDR, using pseudo-HDR' }
 }
 
+// Calibration pattern layout (fractions of the canvas, y from the top). The label
+// overlay in hdrmenu.tsx uses the same numbers.
+export const PATTERN = {
+    cols: 8, x0: 0.04, x1: 0.96, gap: 0.012,
+    peakRow: [0.10, 0.40] as [number, number], // native: display peak test. pseudo: near-white steps
+    blackRow: [0.48, 0.64] as [number, number], // near-black steps through the pipeline
+    rampRow: [0.72, 0.84] as [number, number], // 0..100% grey ramp through the pipeline
+    peakNits: [400, 600, 800, 1000, 1400, 2000, 4000, 10000],
+    whiteSteps: [0.86, 0.88, 0.90, 0.92, 0.94, 0.96, 0.98, 1.0], // SDR signal
+    blackSteps: [0, 0.01, 0.02, 0.03, 0.04, 0.06, 0.08, 0.10], // SDR signal
+}
+
 // GLSL, appended to the compose shader. Input c is gamma-encoded SDR in 0..1.
 export const HDR_GLSL = `
 uniform int hdrOut;          // 0 off, 1 scRGB, 2 PQ, 3 pseudo
@@ -134,7 +157,9 @@ uniform float hdrBlack;
 uniform float hdrLocal;
 uniform float hdrVib;
 uniform float hdrReserve;
-uniform float hdrPaper;      // PQ: nits for 1.0
+uniform float hdrPaper;      // native: nits for SDR white
+uniform float hdrOsWhite;    // scRGB: nits the compositor shows 1.0 at
+uniform float hdrDispPeak;   // native: display peak nits (roll-off target)
 uniform int hdrGamma22;
 uniform sampler2D hdrBlur;   // mipmapped luma for local contrast
 uniform float hdrBlurLod;
@@ -169,12 +194,35 @@ float blurLuma(vec2 uv) {
     return s;
 }
 
+// Encode absolute nits (BT.709 primaries) for the native outputs, no processing.
+vec3 nativeEncode(vec3 nits) {
+    if (hdrOut == 2) {
+        const mat3 TO2020 = mat3(0.6274, 0.0691, 0.0164, 0.3293, 0.9195, 0.0880, 0.0433, 0.0114, 0.8956);
+        return pqEncode(max(TO2020 * nits, 0.0));
+    }
+    return srgbEncode(nits / hdrOsWhite);
+}
+
+// Soft roll-off of highlights into the display's peak: identity below 75% of the
+// peak, and the brightest value the expansion can produce lands exactly on the peak.
+vec3 rollOff(vec3 nits) {
+    float P = hdrPaper * hdrPeak / hdrDispPeak;
+    float mx = max(max(nits.r, nits.g), nits.b) / hdrDispPeak;
+    const float S = 0.75;
+    if (P > 1.0 && mx > S) {
+        float k = (P - 1.0) / ((1.0 - S) * (P - S));
+        float nm = S + (mx - S) / (1.0 + (mx - S) * k);
+        nits *= nm / mx;
+    }
+    return nits;
+}
+
 vec3 hdrProcess(vec3 c, vec2 uv) {
     // 1. black crush, in the gamma domain
     c = max(c - hdrBlack, 0.0) / (1.0 - hdrBlack);
 
     // 2. local contrast: push luma away from its blurred surroundings
-    if (hdrLocal > 0.0) {
+    if (hdrLocal > 0.0 && uv.x >= 0.0) { // uv.x < 0: calibration pattern, no local contrast
         float y = dot(c, W709);
         float yb = max(blurLuma(uv) - hdrBlack, 0.0) / (1.0 - hdrBlack);
         float d = (y - yb) * hdrLocal;
@@ -200,11 +248,7 @@ vec3 hdrProcess(vec3 c, vec2 uv) {
     // 4. highlight expansion
     lin *= 1.0 + (hdrPeak - 1.0) * w;
 
-    if (hdrOut == 1) return srgbEncode(lin);
-    if (hdrOut == 2) {
-        const mat3 TO2020 = mat3(0.6274, 0.0691, 0.0164, 0.3293, 0.9195, 0.0880, 0.0433, 0.0114, 0.8956);
-        return pqEncode(max(TO2020 * lin, 0.0) * hdrPaper);
-    }
+    if (hdrOut == 1 || hdrOut == 2) return nativeEncode(rollOff(lin * hdrPaper));
     // pseudo: paper white down to 1/reserve, then a soft shoulder that lands the
     // brightest possible value exactly on 1.0 (identity when there's nothing to fit)
     lin /= hdrReserve;
@@ -217,5 +261,41 @@ vec3 hdrProcess(vec3 c, vec2 uv) {
         lin *= nm / mx;
     }
     return sdrEncode(clamp(lin, 0.0, 1.0));
+}
+
+// Calibration pattern. p: canvas position 0..1, y from the top.
+vec3 hdrPattern(vec2 p) {
+    const float X0 = ${PATTERN.x0}, X1 = ${PATTERN.x1}, GAP = ${PATTERN.gap};
+    float colW = (X1 - X0) / ${PATTERN.cols}.0;
+    float fx = (p.x - X0) / colW;
+    int col = int(floor(fx));
+    float inCol = fract(fx) * colW;
+    bool inTile = p.x >= X0 && p.x < X1 && inCol > GAP * 0.5 && inCol < colW - GAP * 0.5;
+    float tx = (inCol - GAP * 0.5) / (colW - GAP); // 0..1 inside the tile
+    vec2 none = vec2(-1.0);
+    bool native = hdrOut == 1 || hdrOut == 2;
+
+    // row 1
+    if (inTile && p.y >= ${PATTERN.peakRow[0]} && p.y < ${PATTERN.peakRow[1]}) {
+        float ty = (p.y - ${PATTERN.peakRow[0]}) / (${PATTERN.peakRow[1]} - ${PATTERN.peakRow[0]});
+        bool inner = abs(tx - 0.5) < 0.22 && abs(ty - 0.5) < 0.22;
+        if (native) {
+            // raw nits, unprocessed: the inner square stays visible while the display can show its level
+            float steps[8] = float[8](${PATTERN.peakNits.map(v => v.toFixed(1)).join(', ')});
+            return nativeEncode(vec3(inner ? steps[col] : 10000.0));
+        }
+        float w[8] = float[8](${PATTERN.whiteSteps.map(v => v.toFixed(3)).join(', ')});
+        return hdrProcess(vec3(inner ? w[col] : 1.0), none);
+    }
+    // row 2: near-black steps on black
+    if (p.y >= ${PATTERN.blackRow[0]} && p.y < ${PATTERN.blackRow[1]}) {
+        float b[8] = float[8](${PATTERN.blackSteps.map(v => v.toFixed(3)).join(', ')});
+        return hdrProcess(vec3(inTile ? b[col] : 0.0), none);
+    }
+    // row 3: grey ramp
+    if (p.y >= ${PATTERN.rampRow[0]} && p.y < ${PATTERN.rampRow[1]} && p.x >= X0 && p.x < X1) {
+        return hdrProcess(vec3((p.x - X0) / (X1 - X0)), none);
+    }
+    return hdrProcess(vec3(0.0), none);
 }
 `

@@ -15,6 +15,21 @@ There are presets (Natural, Balanced, Vivid) and sliders: peak brightness (nativ
 
 On Linux there's one more checkbox, **Native HDR on Linux (Wayland)**, which takes effect after a restart. You can also start the app with `--native-hdr` (or `--no-native-hdr`).
 
+## Calibrating it
+
+The **Calibration** section at the bottom of the panel is for getting an accurate picture on your own screen:
+
+- **Show test pattern** replaces the stream with a calibration pattern, with labels and step-by-step instructions in the panel. Go fullscreen first.
+  - **Peak row** (native): tiles at 400–10000 nits, each with an inner square on a 10000-nit surround. The square stays visible only while your display can show its level. Set **Display peak** to the brightest tile where you can still see the square, the same idea as the Windows HDR Calibration app.
+  - **Near-white row** (pseudo): 86–100% steps after processing. If the squares near 100% vanish, lower **Highlight boost**.
+  - **Near-black row**: 0–10% steps after processing. Raise **Black crush** until 0% is fully black but 2% is still visible.
+  - **Grey ramp**: should be smooth, with no bands and no flat ends.
+- **Display peak (nits)**: highlights roll off smoothly into this level, so nothing clips. Below 75% of it the picture is untouched.
+- **Paper white (nits)**: the brightness of normal, SDR-level content, now for both signals. 203 is the BT.2408 reference; 100–150 suits a dark room.
+- **Windows SDR white (nits)** (scRGB only): enter the value of Windows' "SDR content brightness" slider (80 nits + 4 per step). This lets the scRGB output hit exact nits as well.
+- **Reference** preset: the closest to the source. Modest highlight expansion only, with no local contrast, vibrance or black crush.
+- **Reset to defaults** restores everything except the mode.
+
 ## What "HDR" means for an xCloud stream
 
 xCloud and xHome send an 8-bit SDR (BT.709) video stream. There's no HDR signal in it to pass through. So this does what Windows AutoHDR and NVIDIA RTX HDR do: inverse tone mapping. It takes the SDR picture and expands it into HDR, mostly by sending the brightest parts (sky, lights, explosions, specular highlights) above SDR white.
@@ -66,7 +81,7 @@ The upscaler and HDR are independent. Either one alone draws the canvas, and wit
 
 ## How I checked it
 
-`yarn desktop test:hdr` (`tests/hdr/`) bundles the real pipeline and runs it in Electron with SwiftShader, then reads back the drawn pixels. It runs in CI too. 35 checks, including:
+`yarn desktop test:hdr` (`tests/hdr/`) bundles the real pipeline and runs it in Electron with SwiftShader, then reads back the drawn pixels. It runs in CI too. 42 checks, including:
 
 - Off hides the canvas. Pseudo with neutral settings is identical to the input, with both decode curves.
 - Pseudo defaults: monotonic grey ramp, black stays 0, white stays 255, highlights lifted (220 → 232), mid-tones within 2/255, no early clipping.
@@ -76,6 +91,7 @@ The upscaler and HDR are independent. Either one alone draws the canvas, and wit
 - Auto on an SDR display falls back to pseudo and the buffer goes back to `RGBA8`. Switching native → pseudo → off → native on one context works, with no warnings.
 - Local contrast raises edge contrast on a 720p frame (140 → 156 at 80%) and leaves flat areas alone.
 - FSRCNNX together with native HDR runs both. FSRCNNX alone still works.
+- Calibration: with a 10× peak on an 800-nit display, the brightest highlight lands exactly on 800 nits (PQ 0.7275), still monotonic, with mid-tones untouched. scRGB with 160-nit paper white on a 320-nit OS white gives exactly 0.5 linear. The pattern's peak tiles read back as raw 400 / 1000 / 10000 nits, and the near-black steps rise from true 0.
 
 Regression: with HDR off, I ran the old and the new pipeline side by side (Off, FSRCNNX, ArtCNN C4F16; strength 1 and 1.6; Catmull-Rom and bilinear). All 12 outputs are pixel-identical.
 
