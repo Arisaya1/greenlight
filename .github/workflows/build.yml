@@ -632,4 +632,4 @@ jobs:
               pull_number: context.payload.pull_request.number,
               merge_method: 'merge',
             });
-            console.log('Dependabot PR merged successfully.');
+            console.log('Dependabot PR merged successfully.');# ci trigger: flatpak test build for PR 1 (test branch only)
