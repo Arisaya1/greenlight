@@ -87,7 +87,7 @@ export default class Authentication {
                 this._appLevel = 1
             }
 
-            this.withTimeout(this._msal.getWebToken(), 20000, 'getWebToken').then((webToken) => {
+            this.withTimeout(this._msal.getWebToken(), 45000, 'getWebToken').then((webToken) => {
                 this._application.log('authenticationV2', __filename+'[getTokens()] Web token received')
                 this._application.authenticationCompleted(streamingTokens, webToken)
 
@@ -101,6 +101,15 @@ export default class Authentication {
 
         }).catch((err) => {
             this._application.log('authenticationV2', '[startSilentFlow()] Failed to retrieve streaming tokens:', err)
+            if(err instanceof TimeoutError){
+                // A network stall, not a bad login: don't make the user sign in again.
+                this._isAuthenticating = false
+                dialog.showMessageBox({
+                    message: 'Xbox Live did not respond in time. Check your connection and restart Greenlight.',
+                    type: 'error',
+                })
+                return
+            }
             dialog.showMessageBox({
                 message: "Failed to retrieve streaming tokens. Please sign in again.",
                 type: 'error',
@@ -174,12 +183,12 @@ export default class Authentication {
 
         // The token library sets no request timeout, so one stalled connection (seen on
         // xsts.auth.xboxlive.com) left the app on the loading screen forever. Give each
-        // attempt 20s and retry a couple of times before reporting a failure.
+        // attempt 45s and retry a couple of times before reporting a failure.
         const attempts = 3
         let streamingTokens
         for(let attempt = 1; ; attempt++){
             try {
-                streamingTokens = await this.withTimeout(this._msal.getStreamingTokens(), 20000, 'getStreamingTokens')
+                streamingTokens = await this.withTimeout(this._msal.getStreamingTokens(), 45000, 'getStreamingTokens')
                 break
             } catch(error){
                 if(!(error instanceof TimeoutError) || attempt >= attempts) throw error
