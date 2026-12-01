@@ -8,6 +8,8 @@ import uPlot from 'uplot'
 import Ipc from '../../lib/ipc'
 import startStallWatchdog from '../../lib/stallwatchdog'
 import UpscalerMenu from './upscalermenu'
+import HdrMenu from './hdrmenu'
+import useVideoPipeline from './usevideopipeline'
 import { useTranslation } from 'react-i18next'
 
 interface StreamComponentProps {
@@ -34,6 +36,8 @@ function StreamComponent({
 
     const [micStatus, setMicStatus] = React.useState(false)
     const [upscalerOpen, setUpscalerOpen] = React.useState(false)
+    const [hdrOpen, setHdrOpen] = React.useState(false)
+    const pipeline = useVideoPipeline()
     const [waitingSeconds, setWaitingSeconds] = React.useState(0)
 
 
@@ -420,7 +424,10 @@ function StreamComponent({
                             textAlign: 'right',
                         }}>
                             <Button label={<span><i className="fa-solid fa-wand-magic-sparkles"></i> Upscale</span>} title="Upscaler settings" className={upscalerOpen ? 'btn-primary' : 'btn'} onClick={(e) => {
-                                e.target.blur(); setUpscalerOpen(!upscalerOpen)
+                                e.target.blur(); setHdrOpen(false); setUpscalerOpen(!upscalerOpen)
+                            }}></Button> &nbsp;
+                            <Button label={<span><i className="fa-solid fa-sun"></i> HDR</span>} title="HDR settings" className={hdrOpen ? 'btn-primary' : 'btn'} onClick={(e) => {
+                                e.target.blur(); setUpscalerOpen(false); setHdrOpen(!hdrOpen)
                             }}></Button> &nbsp;
                             <Button label={<i className="fa-solid fa-bug"></i>} title={t("streamWindow.debugTitle")} onClick={(e) => {
                                 e.target.blur(); toggleDebug()
@@ -429,7 +436,8 @@ function StreamComponent({
                     </div>
                 </div>
 
-                <UpscalerMenu open={upscalerOpen} onClose={() => setUpscalerOpen(false)} />
+                <UpscalerMenu open={upscalerOpen} onClose={() => setUpscalerOpen(false)} pipeline={pipeline} />
+                <HdrMenu open={hdrOpen} onClose={() => setHdrOpen(false)} pipeline={pipeline} />
 
                 <div id="component_streamcomponent_debug" className='hidden'>
                     <p>{t("streamWindow.debugTitle")}:</p>

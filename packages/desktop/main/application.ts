@@ -11,6 +11,8 @@ import xboxWebApi from 'xbox-webapi'
 import xCloudApi from './helpers/xcloudapi'
 
 import pkg from '../package.json'
+import fs from 'node:fs'
+import nodePath from 'node:path'
 
 import i18n from 'i18next';
 
@@ -56,6 +58,7 @@ export default class Application {
         // ElectronApp.commandLine.appendSwitch('ignore-gpu-blocklist')
         // ElectronApp.commandLine.appendSwitch('no-sandbox')
         ElectronApp.commandLine.appendSwitch('enable-zero-copy')
+        this.configureLinuxHdr()
 
         this.readStartupFlags()
         this.loadApplicationDefaults()
@@ -79,6 +82,45 @@ export default class Application {
 
     resetAutostream(){
         this._startupFlags.autoStream = ''
+    }
+
+    // Real HDR on Linux needs Chromium to talk to the compositor over Wayland with the
+    // wp_color_management_v1 protocol (KDE Plasma 6, ...). Over X11/Xwayland, which is
+    // what Steam Deck Game Mode gives apps, there is no HDR path, so the renderer falls
+    // back to pseudo-HDR. Opt-in via settings (video_hdr_wayland) or --native-hdr.
+    configureLinuxHdr(){
+        if(process.platform !== 'linux') return
+
+        let wanted = process.argv.includes('--native-hdr')
+        if(process.argv.includes('--no-native-hdr')) wanted = false
+        else if(!wanted){
+            try {
+                const settings = this._store.get('settings', {}) as { video_hdr_wayland?: boolean }
+                wanted = settings.video_hdr_wayland === true
+            } catch {
+                wanted = false
+            }
+        }
+
+        const display = process.env.WAYLAND_DISPLAY
+        const runtimeDir = process.env.XDG_RUNTIME_DIR
+        const socket = display ? (nodePath.isAbsolute(display) ? display : (runtimeDir ? nodePath.join(runtimeDir, display) : '')) : ''
+        const haveWayland = socket !== '' && fs.existsSync(socket)
+
+        if(wanted && haveWayland){
+            console.log(__filename+'[configureLinuxHdr()] Native HDR: using Wayland with color management ('+socket+')')
+            ElectronApp.commandLine.appendSwitch('ozone-platform', 'wayland')
+            ElectronApp.commandLine.appendSwitch('enable-features', 'WaylandWpColorManagerV1')
+        } else {
+            if(wanted){
+                console.log(__filename+'[configureLinuxHdr()] Native HDR requested but no Wayland socket found; staying on X11 (pseudo-HDR still works)')
+            }
+            // The Flatpak now holds a Wayland socket for the option above. Keep everyone
+            // else on X11 like before, so nothing changes unless they opt in.
+            if(process.env.FLATPAK_ID !== undefined){
+                ElectronApp.commandLine.appendSwitch('ozone-platform', 'x11')
+            }
+        }
     }
 
     readStartupFlags(){

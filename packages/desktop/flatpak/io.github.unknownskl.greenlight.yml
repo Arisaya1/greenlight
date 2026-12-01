@@ -11,6 +11,8 @@ separate-locales: false
 finish-args:
   - --share=ipc
   - --socket=fallback-x11
+  # Only used when "Native HDR on Linux (Wayland)" is enabled; the app stays on X11 otherwise
+  - --socket=wayland
   - --socket=pulseaudio
   - --share=network
   - --allow=bluetooth

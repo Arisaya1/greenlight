@@ -1,6 +1,8 @@
-// Real-time luma upscaler for the stream <video>, running mpv user shaders
-// (FSRCNNX, ArtCNN, ...) through WebGL2 on a canvas laid over the video.
+// Real-time video pipeline for the stream <video>, drawn through WebGL2 on a canvas
+// laid over the video: mpv luma upscaling shaders (FSRCNNX, ArtCNN, ...) and HDR
+// output (native or pseudo, see ../hdr/hdr.ts). Either can run on its own.
 import { parseMpvShader, compilePass, evalRpn, CompiledPass, TexLayout } from './mpvshader'
+import { HdrSettings, DEFAULT_HDR, HDR_GLSL, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, wantsFloatOutput, resolveOutput, displayIsHdr, clampHdr } from '../hdr/hdr'
 
 export interface UpscalerSettings {
     shader: string // file name in /shaders, or 'off'
@@ -39,7 +41,12 @@ export interface UpscalerStatus {
     outSize: [number, number]
     fps: number
     gpuMs: number | null
+    hdrOut: number // OUT_* from hdr.ts: what the last frame was drawn as
+    hdrReason: string
+    displayHdr: boolean
 }
+
+export const EMPTY_STATUS: UpscalerStatus = { active: false, loading: false, error: null, inSize: [0, 0], outSize: [0, 0], fps: 0, gpuMs: null, hdrOut: OUT_OFF, hdrReason: 'Off', displayHdr: false }
 
 const VS = `#version 300 es
 in vec2 a; void main() { gl_Position = vec4(a, 0.0, 1.0); }`
@@ -66,6 +73,7 @@ uniform vec4 rect;
 uniform int useLuma;
 uniform int catmull;
 out vec4 o;
+${HDR_GLSL}
 float lumaCatmull(sampler2D luma, vec2 lumaSize, vec2 uv) {
     vec2 p = uv * lumaSize - 0.5;
     vec2 f = fract(p);
@@ -104,7 +112,9 @@ void main() {
         }
         rgb += clamp(yHi, 0.0, 1.0) - yLo;
     }
-    o = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+    rgb = clamp(rgb, 0.0, 1.0);
+    if (hdrOut != 0) rgb = hdrProcess(rgb, uv);
+    o = vec4(rgb, 1.0);
 }`
 
 interface Target { fbo: WebGLFramebuffer; texs: WebGLTexture[]; w: number; h: number }
@@ -115,6 +125,13 @@ export class Upscaler {
     private canvas: HTMLCanvasElement
     private video: HTMLVideoElement | HTMLImageElement
     private settings: UpscalerSettings
+    private hdr: HdrSettings
+    private floatCtx: boolean // context created with alpha, so it can hold an RGBA16F drawing buffer
+    private bufMode = '' // drawing buffer config last applied: size + format
+    private floatRefused = false // driver wouldn't give us an RGBA16F drawing buffer
+    private blur: { tex: WebGLTexture; fbo: WebGLFramebuffer; w: number; h: number; levels: number } | null = null
+    private mql: MediaQueryList | null = null
+    private onDisplayChange = () => this.render()
     private vbo: WebGLBuffer
     private srcTex: WebGLTexture
     private lumaProg: Prog
@@ -131,13 +148,15 @@ export class Upscaler {
     private queries: WebGLQuery[] = []
     private frames = 0
     private fpsT0 = performance.now()
-    status: UpscalerStatus = { active: false, loading: false, error: null, inSize: [0, 0], outSize: [0, 0], fps: 0, gpuMs: null }
+    status: UpscalerStatus = { ...EMPTY_STATUS }
     onStatus: ((s: UpscalerStatus) => void) | null = null
     outputOverride: [number, number] | null = null // tests: fixed canvas size
 
-    constructor(video: HTMLVideoElement | HTMLImageElement, settings: UpscalerSettings) {
+    constructor(video: HTMLVideoElement | HTMLImageElement, settings: UpscalerSettings, hdr: HdrSettings = DEFAULT_HDR) {
         this.video = video
         this.settings = settings
+        this.hdr = clampHdr(hdr)
+        this.floatCtx = wantsFloatOutput(this.hdr)
         const canvas = document.createElement('canvas')
         canvas.id = 'component_streamcomponent_upscaler'
         Object.assign(canvas.style, {
@@ -147,7 +166,10 @@ export class Upscaler {
         video.parentElement.style.position = video.parentElement.style.position || 'fixed'
         video.parentElement.appendChild(canvas)
         this.canvas = canvas
-        const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, desynchronized: true, powerPreference: 'high-performance' })
+        // An RGBA16F drawing buffer (native HDR) needs alpha:true; we always write alpha = 1.
+        const gl = canvas.getContext('webgl2', this.floatCtx
+            ? { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, powerPreference: 'high-performance' }
+            : { alpha: false, antialias: false, depth: false, desynchronized: true, powerPreference: 'high-performance' })
         if (!gl) throw new Error('WebGL2 not available')
         if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) {
             throw new Error('float render targets not supported')
@@ -162,6 +184,10 @@ export class Upscaler {
         this.composeProg = this.link(COMPOSE_FS)
         this.ro = new ResizeObserver(() => this.render())
         this.ro.observe(video)
+        try {
+            this.mql = matchMedia('(dynamic-range: high)')
+            this.mql.addEventListener('change', this.onDisplayChange)
+        } catch { this.mql = null }
         if (video instanceof HTMLVideoElement) {
             const loop = () => {
                 if (this.destroyed) return
@@ -202,11 +228,27 @@ export class Upscaler {
         this.emit(true)
     }
 
+    applyHdr(hdr: HdrSettings) {
+        this.hdr = clampHdr(hdr)
+        this.render()
+        this.emit(true)
+    }
+
+    // True when the new HDR settings need a differently configured WebGL context
+    // (the owner then recreates the pipeline).
+    needsRecreate(hdr: HdrSettings): boolean {
+        return wantsFloatOutput(hdr) !== this.floatCtx
+    }
+
     destroy() {
         this.destroyed = true
         if (this.video instanceof HTMLVideoElement) this.video.cancelVideoFrameCallback(this.rvfc)
         this.ro.disconnect()
+        this.mql?.removeEventListener('change', this.onDisplayChange)
         this.freePasses()
+        this.freeTarget(this.lumaTarget)
+        this.lumaTarget = null
+        this.freeBlur()
         const lose = this.gl.getExtension('WEBGL_lose_context')
         if (lose) lose.loseContext()
         this.canvas.remove()
@@ -359,23 +401,96 @@ export class Upscaler {
         return [Math.floor((cw - w) / 2), Math.floor((ch - h) / 2), w, h]
     }
 
+    private freeBlur() {
+        if (!this.blur) return
+        this.gl.deleteTexture(this.blur.tex)
+        this.gl.deleteFramebuffer(this.blur.fbo)
+        this.blur = null
+    }
+
+    // Luma at video size with a full mip chain; the HDR local-contrast step samples a
+    // high mip of it as the "surroundings" of each pixel.
+    private renderBlur(vw: number, vh: number) {
+        const gl = this.gl
+        if (!this.blur || this.blur.w !== vw || this.blur.h !== vh) {
+            this.freeBlur()
+            const levels = Math.floor(Math.log2(Math.max(vw, vh))) + 1
+            const tex = gl.createTexture()
+            gl.bindTexture(gl.TEXTURE_2D, tex)
+            gl.texStorage2D(gl.TEXTURE_2D, levels, gl.RGBA8, vw, vh)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+            const fbo = gl.createFramebuffer()
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+            this.blur = { tex, fbo, w: vw, h: vh, levels }
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.blur.fbo)
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0])
+        gl.viewport(0, 0, vw, vh)
+        gl.useProgram(this.lumaProg.prog)
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
+        gl.uniform1i(this.lumaProg.loc.src, 0)
+        this.draw()
+        gl.bindTexture(gl.TEXTURE_2D, this.blur.tex)
+        gl.generateMipmap(gl.TEXTURE_2D)
+    }
+
+    // Size the drawing buffer and switch it between SDR RGBA8 and HDR RGBA16F.
+    // Returns the output actually in effect (float may be refused by the driver).
+    private configureOutput(cw: number, ch: number, out: number): number {
+        const gl = this.gl as any
+        const float = out === OUT_SCRGB || out === OUT_PQ
+        const key = `${cw}x${ch}:${float ? (out === OUT_PQ ? 'pq' : 'scrgb') : 'sdr'}`
+        if (key === this.bufMode) return out
+        if (this.canvas.width !== cw || this.canvas.height !== ch) {
+            this.canvas.width = cw; this.canvas.height = ch
+        }
+        if (this.floatCtx && typeof gl.drawingBufferStorage === 'function') {
+            try {
+                gl.drawingBufferColorSpace = out === OUT_PQ ? 'rec2100-pq' : 'srgb'
+                gl.drawingBufferStorage(float ? gl.RGBA16F : gl.RGBA8, cw, ch)
+                const c = this.canvas as any
+                if (typeof c.configureHighDynamicRange === 'function') c.configureHighDynamicRange({ mode: float ? 'extended' : 'default' })
+            } catch (e) {
+                console.warn('[hdr] could not configure the drawing buffer', e)
+            }
+            if (float && (gl.drawingBufferFormat !== gl.RGBA16F || (out === OUT_PQ && gl.drawingBufferColorSpace !== 'rec2100-pq'))) {
+                console.warn('[hdr] float HDR drawing buffer refused, falling back to pseudo-HDR')
+                this.bufMode = ''
+                this.floatRefused = true
+                this.status.hdrReason = 'GPU refused the HDR buffer, using pseudo-HDR'
+                return this.configureOutput(cw, ch, OUT_PSEUDO)
+            }
+        }
+        this.bufMode = key
+        return out
+    }
+
     render() {
         if (this.destroyed) return
         const gl = this.gl, v = this.video
         const vw = v instanceof HTMLVideoElement ? v.videoWidth : v.naturalWidth
         const vh = v instanceof HTMLVideoElement ? v.videoHeight : v.naturalHeight
-        const off = this.settings.shader === 'off' || this.status.error !== null
-        if (off || !vw || !vh || gl.isContextLost()) {
+        const displayHdr = displayIsHdr()
+        const res = resolveOutput(this.hdr, this.floatCtx && !this.floatRefused, displayHdr)
+        this.status.displayHdr = displayHdr
+        this.status.hdrReason = this.floatRefused && res.out === OUT_PSEUDO && this.hdr.mode !== 'pseudo'
+            ? 'GPU refused the HDR buffer, using pseudo-HDR' : res.reason
+        const upscaleOn = this.settings.shader !== 'off' && this.status.error === null
+        if ((!upscaleOn && res.out === OUT_OFF) || !vw || !vh || gl.isContextLost()) {
             this.canvas.style.display = 'none'
             this.status.active = false
+            this.status.hdrOut = OUT_OFF
             this.emit()
             return
         }
         const dpr = window.devicePixelRatio || 1
         const [cw, ch] = this.outputOverride || [Math.max(1, Math.round(v.clientWidth * dpr)), Math.max(1, Math.round(v.clientHeight * dpr))]
-        if (this.canvas.width !== cw || this.canvas.height !== ch) {
-            this.canvas.width = cw; this.canvas.height = ch
-        }
+        const out = this.configureOutput(cw, ch, res.out)
         const rect = this.contentRect(cw, ch, vw, vh)
 
         let q: WebGLQuery | null = null
@@ -389,82 +504,112 @@ export class Upscaler {
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, v)
 
-        // luma plane
-        if (!this.lumaTarget || this.lumaTarget.w !== vw || this.lumaTarget.h !== vh) {
-            this.freeTarget(this.lumaTarget)
-            this.lumaTarget = this.makeTarget(vw, vh, 1, gl.LINEAR)
-        }
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.lumaTarget.fbo)
-        gl.viewport(0, 0, vw, vh)
-        gl.useProgram(this.lumaProg.prog)
-        gl.activeTexture(gl.TEXTURE0)
-        gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
-        gl.uniform1i(this.lumaProg.loc.src, 0)
-        this.draw()
-
-        // shader passes
-        const texMap: Record<string, Target> = { LUMA: this.lumaTarget }
-        const sizes: Record<string, [number, number]> = { LUMA: [vw, vh], HOOKED: [vw, vh], NATIVE_CROPPED: [vw, vh], OUTPUT: [rect[2], rect[3]] }
+        // shader passes on the luma plane
+        let lumaOut: Target | null = null
         let ran = false
-        for (let i = 0; i < this.passes.length; i++) {
-            const c = this.passes[i], p = c.pass, prog = this.passProgs[i]
-            if (this.settings.mode === 'auto' && p.when && !evalRpn(p.when, sizes)) continue
-            const hs = sizes[p.hook]
-            sizes.HOOKED = hs
-            const dw = Math.round(p.width ? evalRpn(p.width, sizes) : hs[0])
-            const dh = Math.round(p.height ? evalRpn(p.height, sizes) : hs[1])
-            const { sx, sy } = c.outLayout
-            const rw = Math.ceil(dw / sx), rh = Math.ceil(dh / sy)
-            let t = this.targets[i]
-            if (!t || t.w !== rw || t.h !== rh) {
-                this.freeTarget(t)
-                t = this.targets[i] = this.makeTarget(rw, rh, sx * sy, gl.LINEAR)
+        if (upscaleOn && this.passes.length) {
+            if (!this.lumaTarget || this.lumaTarget.w !== vw || this.lumaTarget.h !== vh) {
+                this.freeTarget(this.lumaTarget)
+                this.lumaTarget = this.makeTarget(vw, vh, 1, gl.LINEAR)
             }
-            gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo)
-            gl.viewport(0, 0, rw, rh)
-            gl.useProgram(prog.prog)
-            gl.uniform2f(prog.loc.OUT_size, rw, rh)
-            c.samplers.forEach(([uname, tex, k], unit) => {
-                const src = texMap[tex]
-                gl.activeTexture(gl.TEXTURE0 + unit)
-                gl.bindTexture(gl.TEXTURE_2D, src ? src.texs[k] : null)
-                if (prog.loc[uname]) gl.uniform1i(prog.loc[uname], unit)
-            })
-            for (const tex of c.sizeTex) {
-                const s = sizes[tex]
-                if (!s) continue
-                if (prog.loc[tex + '_size']) gl.uniform2f(prog.loc[tex + '_size'], s[0], s[1])
-                if (prog.loc[tex + '_pt']) gl.uniform2f(prog.loc[tex + '_pt'], 1 / s[0], 1 / s[1])
-            }
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.lumaTarget.fbo)
+            gl.viewport(0, 0, vw, vh)
+            gl.useProgram(this.lumaProg.prog)
+            gl.activeTexture(gl.TEXTURE0)
+            gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
+            gl.uniform1i(this.lumaProg.loc.src, 0)
             this.draw()
-            const name = p.save || p.hook
-            texMap[name] = t
-            sizes[name] = [dw, dh]
-            ran = true
+
+            const texMap: Record<string, Target> = { LUMA: this.lumaTarget }
+            const sizes: Record<string, [number, number]> = { LUMA: [vw, vh], HOOKED: [vw, vh], NATIVE_CROPPED: [vw, vh], OUTPUT: [rect[2], rect[3]] }
+            for (let i = 0; i < this.passes.length; i++) {
+                const c = this.passes[i], p = c.pass, prog = this.passProgs[i]
+                if (this.settings.mode === 'auto' && p.when && !evalRpn(p.when, sizes)) continue
+                const hs = sizes[p.hook]
+                sizes.HOOKED = hs
+                const dw = Math.round(p.width ? evalRpn(p.width, sizes) : hs[0])
+                const dh = Math.round(p.height ? evalRpn(p.height, sizes) : hs[1])
+                const { sx, sy } = c.outLayout
+                const rw = Math.ceil(dw / sx), rh = Math.ceil(dh / sy)
+                let t = this.targets[i]
+                if (!t || t.w !== rw || t.h !== rh) {
+                    this.freeTarget(t)
+                    t = this.targets[i] = this.makeTarget(rw, rh, sx * sy, gl.LINEAR)
+                }
+                gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo)
+                gl.viewport(0, 0, rw, rh)
+                gl.useProgram(prog.prog)
+                gl.uniform2f(prog.loc.OUT_size, rw, rh)
+                c.samplers.forEach(([uname, tex, k], unit) => {
+                    const src = texMap[tex]
+                    gl.activeTexture(gl.TEXTURE0 + unit)
+                    gl.bindTexture(gl.TEXTURE_2D, src ? src.texs[k] : null)
+                    if (prog.loc[uname]) gl.uniform1i(prog.loc[uname], unit)
+                })
+                for (const tex of c.sizeTex) {
+                    const s = sizes[tex]
+                    if (!s) continue
+                    if (prog.loc[tex + '_size']) gl.uniform2f(prog.loc[tex + '_size'], s[0], s[1])
+                    if (prog.loc[tex + '_pt']) gl.uniform2f(prog.loc[tex + '_pt'], 1 / s[0], 1 / s[1])
+                }
+                this.draw()
+                const name = p.save || p.hook
+                texMap[name] = t
+                sizes[name] = [dw, dh]
+                ran = true
+            }
+            lumaOut = texMap.LUMA
+            for (let u = 0; u < 8; u++) {
+                gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, null)
+            }
         }
-        for (let u = 0; u < 8; u++) {
-            gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, null)
-        }
+
+        const h = this.hdr
+        const local = out !== OUT_OFF && h.localContrast > 0
+        if (local) this.renderBlur(vw, vh)
 
         // compose to screen
-        const lumaOut = texMap.LUMA
         gl.bindFramebuffer(gl.FRAMEBUFFER, null)
         gl.viewport(0, 0, cw, ch)
         const cp = this.composeProg
         gl.useProgram(cp.prog)
         gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
-        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, lumaOut.texs[0])
         gl.uniform1i(cp.loc.src, 0)
-        gl.uniform1i(cp.loc.luma, 1)
-        gl.uniform2f(cp.loc.lumaSize, lumaOut.w, lumaOut.h)
         gl.uniform4f(cp.loc.rect, rect[0], ch - rect[1] - rect[3], rect[2], rect[3])
-        gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.lumaTarget.texs[0])
+        if (ran) {
+            gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, lumaOut.texs[0])
+            gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.lumaTarget.texs[0])
+            gl.uniform2f(cp.loc.lumaSize, lumaOut.w, lumaOut.h)
+            gl.uniform2f(cp.loc.lumaBaseSize, vw, vh)
+        }
+        gl.uniform1i(cp.loc.luma, 1)
         gl.uniform1i(cp.loc.lumaBase, 2)
-        gl.uniform2f(cp.loc.lumaBaseSize, vw, vh)
         gl.uniform1f(cp.loc.strength, ran ? Math.max(0, Math.min(2, this.settings.strength ?? 1)) : 1)
         gl.uniform1i(cp.loc.useLuma, ran ? 1 : 0)
         gl.uniform1i(cp.loc.catmull, this.settings.scaler === 'catmull' ? 1 : 0)
+
+        // HDR stage
+        gl.uniform1i(cp.loc.hdrOut, out)
+        gl.uniform1f(cp.loc.hdrPeak, out === OUT_PSEUDO ? h.boost : h.peak)
+        gl.uniform1f(cp.loc.hdrKnee, h.knee)
+        gl.uniform1f(cp.loc.hdrBlack, h.blackCrush)
+        gl.uniform1f(cp.loc.hdrLocal, local ? h.localContrast : 0)
+        gl.uniform1f(cp.loc.hdrVib, h.vibrance)
+        gl.uniform1f(cp.loc.hdrReserve, out === OUT_PSEUDO ? h.reserve : 1)
+        gl.uniform1f(cp.loc.hdrPaper, h.paperWhite)
+        gl.uniform1i(cp.loc.hdrGamma22, h.gamma22 ? 1 : 0)
+        gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, local ? this.blur.tex : null)
+        gl.uniform1i(cp.loc.hdrBlur, 3)
+        if (local) {
+            const lod = Math.min(this.blur.levels - 1, Math.max(0, Math.log2(vh / 48)))
+            const l = Math.floor(lod)
+            gl.uniform1f(cp.loc.hdrBlurLod, lod)
+            gl.uniform2f(cp.loc.hdrBlurTexel, 1 / Math.max(1, vw >> l), 1 / Math.max(1, vh >> l))
+        }
         this.draw()
+        for (let u = 0; u < 4; u++) {
+            gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, null)
+        }
 
         if (q) {
             gl.endQuery(this.timerExt.TIME_ELAPSED_EXT)
@@ -480,6 +625,7 @@ export class Upscaler {
             this.frames = 0; this.fpsT0 = now
         }
         this.status.active = ran
+        this.status.hdrOut = out
         this.status.inSize = [vw, vh]
         this.status.outSize = [rect[2], rect[3]]
         this.emit()

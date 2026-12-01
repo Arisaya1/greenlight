@@ -40,6 +40,9 @@ export const defaultSettings = {
     video_enabled: true,
     audio_enabled: true,
 
+    // Linux: run as a native Wayland client with color management so HDR can reach the display (needs restart)
+    video_hdr_wayland: false,
+
     // WebUI
     webui_autostart: false,
     webui_port: 9003,

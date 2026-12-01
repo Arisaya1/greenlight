@@ -1,0 +1,241 @@
+// GPU tests for the HDR stage of the stream pipeline. Bundled by run.mjs and run
+// in a real Electron renderer (CanvasHDR on), reading back the drawn pixels.
+import { Upscaler, DEFAULT_SETTINGS } from '../../renderer/lib/upscaler/upscaler'
+import { DEFAULT_HDR, NEUTRAL_HDR, HdrSettings, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, clampHdr } from '../../renderer/lib/hdr/hdr'
+
+const W = 256, H = 64
+type Px = Float32Array | Uint8Array
+
+const results: { name: string; ok: boolean; detail: string }[] = []
+function check(name: string, ok: boolean, detail = '') {
+    results.push({ name, ok, detail })
+}
+
+// Row 0..31: grey ramp 0..255. Rows 32..47: saturated red/green/blue/yellow ramps. Rows 48..63: hard edge.
+function makeImage(): Promise<HTMLImageElement> {
+    const c = document.createElement('canvas')
+    c.width = W; c.height = H
+    const g = c.getContext('2d')
+    for (let x = 0; x < W; x++) {
+        g.fillStyle = `rgb(${x},${x},${x})`; g.fillRect(x, 0, 1, 32)
+        const band = Math.floor(x / 64), t = (x % 64) * 4 + 3
+        const col = [[t, 0, 0], [0, t, 0], [0, 0, t], [t, t, 0]][band]
+        g.fillStyle = `rgb(${col.join(',')})`; g.fillRect(x, 32, 1, 16)
+        g.fillStyle = x < W / 2 ? 'rgb(60,60,60)' : 'rgb(200,200,200)'; g.fillRect(x, 48, 1, 16)
+    }
+    const img = new Image()
+    img.style.objectFit = 'fill'
+    img.style.width = W + 'px'; img.style.height = H + 'px'
+    return new Promise(r => { img.onload = () => r(img); img.src = c.toDataURL() })
+}
+
+function read(u: Upscaler, float: boolean): Px {
+    const gl = (u as any).gl as WebGL2RenderingContext
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    const px = float ? new Float32Array(W * H * 4) : new Uint8Array(W * H * 4)
+    gl.readPixels(0, 0, W, H, gl.RGBA, float ? gl.FLOAT : gl.UNSIGNED_BYTE, px)
+    return px
+}
+// pixel at image coords (x, y from top); readPixels is bottom-up
+const at = (px: Px, x: number, y: number, ch = 0) => px[((H - 1 - y) * W + x) * 4 + ch]
+const norm = (px: Px) => (px instanceof Uint8Array ? 255 : 1)
+const greyRow = (px: Px) => Array.from({ length: W }, (_, x) => at(px, x, 8) / norm(px))
+
+const srgbEnc = (l: number) => l <= 0.0031308 ? l * 12.92 : 1.055 * Math.pow(l, 1 / 2.4) - 0.055
+const pqEnc = (nits: number) => {
+    const y = Math.pow(Math.min(1, Math.max(0, nits / 10000)), 0.1593017578125)
+    return Math.pow((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y), 78.84375)
+}
+const monotonic = (a: number[], tol = 1e-3) => a.every((v, i) => i === 0 || v >= a[i - 1] - tol)
+
+const warnings: string[] = []
+const origWarn = console.warn
+console.warn = (...a: unknown[]) => { warnings.push(a.map(String).join(' ')); origWarn(...a) }
+
+async function run() {
+    const host = document.createElement('div')
+    host.style.position = 'fixed'; host.style.left = '0'; host.style.top = '0'
+    document.body.appendChild(host)
+    const img = await makeImage()
+    host.appendChild(img)
+
+    const make = (hdr: Partial<HdrSettings>, shader = 'off') => {
+        const u = new Upscaler(img, { ...DEFAULT_SETTINGS, shader, mode: 'always' }, { ...DEFAULT_HDR, ...hdr })
+        u.outputOverride = [W, H]
+        return u
+    }
+    const gl0 = (u: Upscaler) => (u as any).gl as any
+    const canvasOf = (u: Upscaler) => (u as any).canvas as HTMLCanvasElement
+
+    check('display reports SDR in the test runner', !matchMedia('(dynamic-range: high)').matches)
+
+    // 1. off: nothing drawn, canvas hidden
+    {
+        const u = make({ mode: 'off' })
+        u.render()
+        check('off: canvas hidden', canvasOf(u).style.display === 'none' && u.status.hdrOut === OUT_OFF)
+        u.destroy()
+    }
+
+    // 2. pseudo with neutral settings is a pass-through (both decode curves)
+    for (const gamma22 of [true, false]) {
+        const u = make({ mode: 'pseudo', gamma22, ...NEUTRAL_HDR })
+        u.render()
+        const px = read(u, false)
+        let maxErr = 0
+        for (let y = 0; y < H; y += 3) for (let x = 0; x < W; x++) for (let c = 0; c < 3; c++) {
+            const src = y < 32 ? x : y < 48 ? null : (x < W / 2 ? 60 : 200)
+            if (src === null) continue
+            maxErr = Math.max(maxErr, Math.abs(at(px, x, y, c) - src))
+        }
+        check(`pseudo neutral is identity (gamma22=${gamma22})`, maxErr <= 1 && u.status.hdrOut === OUT_PSEUDO, `max error ${maxErr}/255`)
+        u.destroy()
+    }
+
+    // 3. pseudo defaults: monotonic, black stays black, white stays white, highlights lifted, never clips early
+    {
+        const u = make({ mode: 'pseudo' })
+        u.render()
+        const g = greyRow(read(u, false))
+        check('pseudo: grey ramp monotonic', monotonic(g, 1.5 / 255), g.filter((_, i) => i % 32 === 0).map(v => v.toFixed(3)).join(' '))
+        check('pseudo: black stays 0', g[0] === 0 && g[3] === 0)
+        check('pseudo: white is 255', g[255] === 1)
+        check('pseudo: highlights lifted above input', g[220] > 220 / 255 + 0.01, `220 -> ${(g[220] * 255).toFixed(1)}`)
+        check('pseudo: no early clipping', g[240] < 1, `240 -> ${(g[240] * 255).toFixed(1)}`)
+        check('pseudo: midtones stay close (±12/255)', Math.abs(g[128] - 128 / 255) < 12 / 255, `128 -> ${(g[128] * 255).toFixed(1)}`)
+        u.destroy()
+    }
+
+    // 4. pseudo brightness reserve darkens paper white, keeps peak
+    {
+        const u = make({ mode: 'pseudo', ...NEUTRAL_HDR, reserve: 1.5, boost: 1.5, knee: 0.7 })
+        u.render()
+        const g = greyRow(read(u, false))
+        const midLin = Math.pow(g[128], 2.2), expected = Math.pow(128 / 255, 2.2) / 1.5
+        check('pseudo reserve: midtones scaled by 1/reserve (linear)', Math.abs(midLin - expected) < 0.01, `${midLin.toFixed(4)} vs ${expected.toFixed(4)}`)
+        check('pseudo reserve: white still reaches 255', g[255] === 1)
+        check('pseudo reserve: monotonic', monotonic(g, 1.5 / 255))
+        u.destroy()
+    }
+
+    // 5. native scRGB (forced; the runner's display is SDR)
+    {
+        const u = make({ mode: 'native', signal: 'scrgb', ...NEUTRAL_HDR, peak: 4, knee: 0.7 })
+        u.render()
+        const gl = gl0(u)
+        check('native scRGB: RGBA16F drawing buffer', gl.drawingBufferFormat === gl.RGBA16F, '0x' + gl.drawingBufferFormat.toString(16))
+        check('native scRGB: output mode', u.status.hdrOut === OUT_SCRGB, u.status.hdrReason)
+        const g = greyRow(read(u, true))
+        const top = srgbEnc(4)
+        check('native scRGB: white reaches peak (4x SDR white)', Math.abs(g[255] - top) < 0.01, `${g[255].toFixed(4)} vs ${top.toFixed(4)}`)
+        const mid = srgbEnc(Math.pow(128 / 255, 2.2))
+        check('native scRGB: midtones = SDR white-relative, gamma 2.2 decode', Math.abs(g[128] - mid) < 0.004, `${g[128].toFixed(4)} vs ${mid.toFixed(4)}`)
+        check('native scRGB: monotonic', monotonic(g))
+        check('native scRGB: values above 1.0 present', g.filter(v => v > 1).length > 30)
+        u.destroy()
+    }
+
+    // 6. native scRGB vibrance carries wide-gamut (negative) values
+    {
+        const u = make({ mode: 'native', signal: 'scrgb', ...NEUTRAL_HDR, vibrance: 1.6 })
+        u.render()
+        const px = read(u, true)
+        const r = [at(px, 63, 40, 0), at(px, 63, 40, 1), at(px, 63, 40, 2)]
+        check('native scRGB: vibrance pushes saturated red outside sRGB (negative g/b)', r[1] < 0 && r[2] < 0, r.map(v => v.toFixed(3)).join(','))
+        u.destroy()
+    }
+
+    // 7. native HDR10 PQ
+    {
+        const u = make({ mode: 'native', signal: 'pq', ...NEUTRAL_HDR, peak: 4, paperWhite: 203 })
+        u.render()
+        const gl = gl0(u)
+        check('native PQ: rec2100-pq colour space', gl.drawingBufferColorSpace === 'rec2100-pq', gl.drawingBufferColorSpace)
+        const g = greyRow(read(u, true))
+        check('native PQ: white = PQ(812 nits)', Math.abs(g[255] - pqEnc(812)) < 0.003, `${g[255].toFixed(4)} vs ${pqEnc(812).toFixed(4)}`)
+        const mid = pqEnc(203 * Math.pow(128 / 255, 2.2))
+        check('native PQ: mid grey at paper-white scale', Math.abs(g[128] - mid) < 0.003, `${g[128].toFixed(4)} vs ${mid.toFixed(4)}`)
+        check('native PQ: monotonic', monotonic(g))
+        check('native PQ: black ~0', g[0] < 0.001)
+        u.destroy()
+    }
+
+    // 8. auto on an SDR display falls back to pseudo
+    {
+        const u = make({ mode: 'auto' })
+        u.render()
+        check('auto on SDR display -> pseudo', u.status.hdrOut === OUT_PSEUDO, u.status.hdrReason)
+        const gl = gl0(u)
+        check('auto on SDR display: drawing buffer back to RGBA8', gl.drawingBufferFormat === gl.RGBA8, '0x' + gl.drawingBufferFormat.toString(16))
+        // switching modes on the same context: native -> pseudo -> off -> native
+        u.applyHdr({ ...DEFAULT_HDR, mode: 'native' })
+        const n1 = u.status.hdrOut === OUT_SCRGB && gl.drawingBufferFormat === gl.RGBA16F
+        u.applyHdr({ ...DEFAULT_HDR, mode: 'pseudo' })
+        const n2 = u.status.hdrOut === OUT_PSEUDO
+        u.applyHdr({ ...DEFAULT_HDR, mode: 'off' })
+        const n3 = canvasOf(u).style.display === 'none'
+        u.applyHdr({ ...DEFAULT_HDR, mode: 'native' })
+        const n4 = u.status.hdrOut === OUT_SCRGB && canvasOf(u).style.display === 'block'
+        check('mode switching on one context', n1 && n2 && n3 && n4, [n1, n2, n3, n4].join(','))
+        check('needsRecreate only when context type changes', !u.needsRecreate({ ...DEFAULT_HDR, mode: 'native' }) && u.needsRecreate({ ...DEFAULT_HDR, mode: 'pseudo' }))
+        u.destroy()
+    }
+
+    // 9. local contrast on a 720p frame: lifts contrast across an edge, leaves flat areas alone
+    {
+        const c = document.createElement('canvas')
+        c.width = 1280; c.height = 720
+        const g2 = c.getContext('2d')
+        g2.fillStyle = 'rgb(60,60,60)'; g2.fillRect(0, 0, 640, 720)
+        g2.fillStyle = 'rgb(200,200,200)'; g2.fillRect(640, 0, 640, 720)
+        const big = new Image()
+        big.style.objectFit = 'fill'
+        await new Promise(r => { big.onload = r; big.src = c.toDataURL() })
+        host.appendChild(big)
+        const px = (u: Upscaler, x: number) => {
+            const gl = (u as any).gl as WebGL2RenderingContext
+            const p = new Uint8Array(4)
+            gl.readPixels(x, 360, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p)
+            return p[0]
+        }
+        const mk = (local: number) => {
+            const u = new Upscaler(big, { ...DEFAULT_SETTINGS }, { ...DEFAULT_HDR, mode: 'pseudo', ...NEUTRAL_HDR, localContrast: local })
+            u.outputOverride = [1280, 720]
+            u.render()
+            const v = [px(u, 630), px(u, 650), px(u, 40), px(u, 1240)]
+            u.destroy()
+            return v
+        }
+        const b = mk(0), l = mk(0.8)
+        check('local contrast: edge contrast up', l[1] - l[0] > b[1] - b[0] + 10, `edge ${b[1] - b[0]} -> ${l[1] - l[0]}`)
+        check('local contrast: flat areas unchanged', Math.abs(l[2] - b[2]) <= 2 && Math.abs(l[3] - b[3]) <= 2, `${b[2]},${b[3]} -> ${l[2]},${l[3]}`)
+        big.remove()
+    }
+
+    check('no pipeline warnings while switching outputs', warnings.length === 0, warnings.join(' | ').slice(0, 300))
+
+    // 10. settings sanitising
+    {
+        const c = clampHdr({ ...DEFAULT_HDR, peak: 99, knee: -1, mode: 'bogus' as any, vibrance: NaN })
+        check('clampHdr bounds values', c.peak === 10 && c.knee === 0.3 && c.mode === 'off' && c.vibrance === DEFAULT_HDR.vibrance)
+    }
+
+    // 11. upscaler + HDR together (FSRCNNX), and upscaler alone still works
+    {
+        const u = make({ mode: 'native', signal: 'scrgb' }, 'FSRCNNX_x2_8-0-4-1.glsl')
+        u.outputOverride = [W, H]
+        await u.apply({ ...DEFAULT_SETTINGS, shader: 'FSRCNNX_x2_8-0-4-1.glsl', mode: 'always' })
+        u.render()
+        const g = greyRow(read(u, true))
+        check('upscaler + native HDR: shader ran and HDR applied', u.status.active && u.status.hdrOut === OUT_SCRGB && u.status.error === null && g[255] > 1.2,
+            `active=${u.status.active} err=${u.status.error} white=${g[255].toFixed(3)}`)
+        u.applyHdr({ ...DEFAULT_HDR, mode: 'off' })
+        const g2 = greyRow(read(u, false))
+        check('upscaler alone (HDR off): SDR output, shader active', u.status.active && u.status.hdrOut === OUT_OFF && Math.abs(g2[255] - 1) < 0.01 && canvasOf(u).style.display === 'block')
+        u.destroy()
+    }
+
+    return results
+}
+
+(window as any).runHdrTests = () => run().catch(e => [{ name: 'harness', ok: false, detail: String(e && e.stack || e) }])
