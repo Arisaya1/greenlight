@@ -5,6 +5,8 @@ import { Msal } from 'xal-node'
 import AuthTokenStore from './helpers/tokenstore'
 import i18n from 'i18next';
 
+class TimeoutError extends Error {}
+
 
 export default class Authentication {
     _application:Application
@@ -85,7 +87,7 @@ export default class Authentication {
                 this._appLevel = 1
             }
 
-            this._msal.getWebToken().then((webToken) => {
+            this.withTimeout(this._msal.getWebToken(), 20000, 'getWebToken').then((webToken) => {
                 this._application.log('authenticationV2', __filename+'[getTokens()] Web token received')
                 this._application.authenticationCompleted(streamingTokens, webToken)
 
@@ -170,11 +172,34 @@ export default class Authentication {
 
         this._application.log('authenticationV2', '[getStreamingToken()] Found local token:', userToken)
 
-        const streamingTokens = await this._msal.getStreamingTokens()
+        // The token library sets no request timeout, so one stalled connection (seen on
+        // xsts.auth.xboxlive.com) left the app on the loading screen forever. Give each
+        // attempt 20s and retry a couple of times before reporting a failure.
+        const attempts = 3
+        let streamingTokens
+        for(let attempt = 1; ; attempt++){
+            try {
+                streamingTokens = await this.withTimeout(this._msal.getStreamingTokens(), 20000, 'getStreamingTokens')
+                break
+            } catch(error){
+                if(!(error instanceof TimeoutError) || attempt >= attempts) throw error
+                this._application.log('authenticationV2', '[getStreamingToken()] '+error.message+', retrying ('+(attempt + 1)+'/'+attempts+')')
+            }
+        }
         this._application.log('authenticationV2', '[getStreamingToken()] Retrieved streaming tokens:', streamingTokens)
 
         return { xHomeToken: streamingTokens.xHomeToken, xCloudToken: streamingTokens.xCloudToken }
         // return { xHomeToken: streamingTokens.xHomeToken, xCloudToken: undefined }
+    }
+
+    private withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+        return new Promise<T>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new TimeoutError(what+' timed out after '+(ms / 1000)+'s')), ms)
+            promise.then(
+                (value) => { clearTimeout(timer); resolve(value) },
+                (error) => { clearTimeout(timer); reject(error) },
+            )
+        })
     }
 
 

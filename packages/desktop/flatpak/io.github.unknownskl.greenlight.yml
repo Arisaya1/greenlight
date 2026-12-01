@@ -73,10 +73,20 @@ modules:
       - type: script
         dest-filename: run.sh
         commands:
-          - export LIBGL_DRIVERS_PATH=/app/extralib/dri:/usr/lib/x86_64-linux-gnu/dri/intel-vaapi-driver:/usr/lib/x86_64-linux-gnu/GL/default/lib/dri/:${LIBGL_DRIVERS_PATH}
-          - export LIBVA_DRIVERS_PATH=/app/extralib/dri:/usr/lib/x86_64-linux-gnu/dri/intel-vaapi-driver:/usr/lib/x86_64-linux-gnu/GL/default/lib/dri/:${LIBVA_DRIVERS_PATH}
-          - export VK_ICD_FILENAMES=/app/extralib/icd.d/intel_icd.x86_64.json:/app/extralib/icd.d/radeon_icd.x86_64.json:/app/extralib/icd.d/virtio_icd.x86_64.json:/app/extralib/icd.d/intel_hasvk_icd.x86_64.json:/app/extralib/icd.d/lvp_icd.x86_64.json:${VK_ICD_FILENAMES}
-          - export LD_LIBRARY_PATH=/app/extralib:${LD_LIBRARY_PATH}
+          # The bundled patched Mesa (/app/extralib) is older than the 25.08 runtime's GL
+          # loader: radeonsi fails to load ("did not find extension DRI_Mesa"), the GPU
+          # process dies and Chromium falls back to software. Use the runtime's Mesa by
+          # default; GREENLIGHT_PATCHED_MESA=1 brings the old behaviour back.
+          - |
+            if [ "${GREENLIGHT_PATCHED_MESA:-0}" = 1 ]; then
+              export LIBGL_DRIVERS_PATH=/app/extralib/dri:/usr/lib/x86_64-linux-gnu/dri/intel-vaapi-driver:/usr/lib/x86_64-linux-gnu/GL/default/lib/dri/:${LIBGL_DRIVERS_PATH}
+              export LIBVA_DRIVERS_PATH=/app/extralib/dri:/usr/lib/x86_64-linux-gnu/dri/intel-vaapi-driver:/usr/lib/x86_64-linux-gnu/GL/default/lib/dri/:${LIBVA_DRIVERS_PATH}
+              export VK_ICD_FILENAMES=/app/extralib/icd.d/intel_icd.x86_64.json:/app/extralib/icd.d/radeon_icd.x86_64.json:/app/extralib/icd.d/virtio_icd.x86_64.json:/app/extralib/icd.d/intel_hasvk_icd.x86_64.json:/app/extralib/icd.d/lvp_icd.x86_64.json:${VK_ICD_FILENAMES}
+              export LD_LIBRARY_PATH=/app/extralib:${LD_LIBRARY_PATH}
+              echo "runtime mesa = patched (/app/extralib)"
+            else
+              echo "runtime mesa = runtime default"
+            fi
           - echo runtime LD_LIBRARY_PATH = $LD_LIBRARY_PATH
           - echo runtime ARCH = $(uname -m)-$(uname -s | tr '[:upper:]' '[:lower:]')
           # Pick the display backend here: Electron chooses it before the app's JS runs,
