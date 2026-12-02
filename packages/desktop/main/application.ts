@@ -133,7 +133,8 @@ export default class Application {
             updater({
                 // debug: true,
                 silent: true,
-                prereleases: (ElectronApp.getVersion().includes('beta')) ? true : false,
+                // The fork ships its builds as GitHub pre-releases, so always consider them.
+                prereleases: true,
             }, this)
 
             this.log('electron', __filename+'[loadApplicationDefaults()] Electron has been fully loaded. Ready to open windows')
