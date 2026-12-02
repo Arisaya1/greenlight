@@ -22,6 +22,18 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="2.5.0" date="2026-12-02">
+     <description>
+        <ul>
+          <li>HDR output for the stream: native HDR (scRGB / HDR10) on HDR displays, pseudo-HDR on SDR screens and OLEDs</li>
+          <li>AMD FidelityFX Super Resolution 1 upscaler and sharpener</li>
+          <li>Frame pacing: even frame times with no skipped frames, plus a frame-time overlay</li>
+          <li>Optional VA-API hardware video decoding on Linux</li>
+          <li>Built-in updater that downloads and installs new releases</li>
+          <li>Request a keyframe when video decoding stalls, so the stream no longer freezes</li>
+        </ul>
+     </description>
+    </release>
     <release version="2.4.2" date="2026-05-24">
      <description>
         <ul>
