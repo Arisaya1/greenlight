@@ -9,7 +9,7 @@ import Ipc from '../../lib/ipc'
 import startStallWatchdog from '../../lib/stallwatchdog'
 import UpscalerMenu from './upscalermenu'
 import FrameTimeOverlay from './frametimeoverlay'
-import { applyJitterBuffer } from '../../lib/framepacing'
+import { FramePacer, PacingMode } from '../../lib/framepacer'
 import { useSettings } from '../../context/userContext'
 import { useTranslation } from 'react-i18next'
 
@@ -298,17 +298,34 @@ function StreamComponent({
         }
     }
 
-    // Smoothing buffer (Settings > Video). Re-applied until the receivers exist,
-    // and again if the connection is renegotiated.
+    // Frame pacing. Settings > Video sets the default; the Frame times overlay switches it
+    // for this stream only (saving settings mid-stream re-renders the stream page, which
+    // re-binds the player). Attaches to the video track once it exists, and again if the
+    // player replaces it.
+    const [pacingMode, setPacingMode] = React.useState<PacingMode>((settings.video_frame_pacing || 'off') as PacingMode)
     React.useEffect(() => {
-        const ms = Number(settings.video_jitter_buffer_ms) || 0
-        const timer = setInterval(() => {
-            if (applyJitterBuffer(xPlayer?._webrtcClient, ms)) {
-                console.log('[framepacing] jitter buffer target', ms ? ms + ' ms' : 'default')
+        if (pacingMode === 'off' || !FramePacer.supported()) return
+        let pacer: FramePacer | null = null
+        let track: MediaStreamTrack | null = null
+        const attach = () => {
+            const v = document.querySelector('#streamComponent video') as HTMLVideoElement | null
+            const tr = v && v.srcObject instanceof MediaStream ? v.srcObject.getVideoTracks()[0] || null : null
+            if (tr === track && (pacer || !tr)) return
+            pacer?.destroy()
+            pacer = null
+            track = tr
+            if (v && tr && tr.readyState === 'live') {
+                pacer = new FramePacer(v, tr, pacingMode)
+                console.log('[framepacer] pacing stream frames, mode', pacingMode)
             }
-        }, 2000)
-        return () => clearInterval(timer)
-    }, [xPlayer, settings.video_jitter_buffer_ms])
+        }
+        attach()
+        const timer = setInterval(attach, 1000)
+        return () => {
+            clearInterval(timer)
+            pacer?.destroy()
+        }
+    }, [pacingMode])
 
     function streamDisconnect() {
         document.getElementById('streamComponentHolder').innerHTML = ''
@@ -458,7 +475,8 @@ function StreamComponent({
                 </div>
 
                 <UpscalerMenu open={upscalerOpen} onClose={() => setUpscalerOpen(false)} />
-                <FrameTimeOverlay open={frameTimesOpen} xPlayer={xPlayer} onClose={() => setFrameTimesOpen(false)} />
+                <FrameTimeOverlay open={frameTimesOpen} xPlayer={xPlayer} onClose={() => setFrameTimesOpen(false)}
+                    pacing={pacingMode} onPacing={setPacingMode} />
 
                 <div id="component_streamcomponent_debug" className='hidden'>
                     <p>{t("streamWindow.debugTitle")}:</p>

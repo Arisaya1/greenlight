@@ -97,23 +97,13 @@ function SettingsVideo() {
                     <h1>{t('settings.videoAudio.pacingTitle', 'Frame pacing')}</h1>
 
                     <p>
-                        <label>{t('settings.videoAudio.vsyncLabel', 'VSync')}</label>
-                        <label style={{ minWidth: 0 }}>
-                            <input type='checkbox' onChange={() => setRestartSetting({ video_vsync: settings.video_vsync === false })} checked={settings.video_vsync !== false} />&nbsp; ({ settings.video_vsync !== false ? t('settings.videoAudio.enabledLabel') : t('settings.videoAudio.disabledLabel')})
-                        </label><br />
-                        <small>{t('settings.videoAudio.vsyncDescription', 'On: frames are shown on the display\'s refresh, no tearing. Off: frames are shown as soon as they are ready. Turn it off with a G-Sync/FreeSync display in fullscreen so the refresh follows the stream; without one, off only adds tearing. Needs a restart.')}</small>
-                    </p>
-
-                    <p>
-                        <label>{t('settings.videoAudio.jitterBufferLabel', 'Smoothing buffer')}</label>
-                        <select value={ settings.video_jitter_buffer_ms || 0 } onChange={(e) => setSettings({ ...settings, video_jitter_buffer_ms: parseInt(e.target.value) })}>
-                            <option value={0}>{t('settings.videoAudio.jitterBufferOff', 'Off (lowest latency)')}</option>
-                            <option value={16}>16 ms</option>
-                            <option value={33}>33 ms</option>
-                            <option value={50}>50 ms</option>
-                            <option value={100}>100 ms</option>
+                        <label>{t('settings.videoAudio.pacingLabel', 'Frame pacing')}</label>
+                        <select value={ settings.video_frame_pacing || 'off' } onChange={(e) => setSettings({ ...settings, video_frame_pacing: e.target.value })}>
+                            <option value='off'>{t('settings.videoAudio.pacingOff', 'Off')}</option>
+                            <option value='auto'>{t('settings.videoAudio.pacingAuto', 'Auto')}</option>
+                            <option value='smooth'>{t('settings.videoAudio.pacingSmooth', 'Smooth')}</option>
                         </select><br />
-                        <small>{t('settings.videoAudio.jitterBufferDescription', 'Holds frames a little longer so they come out at an even rate when the network delivers them unevenly. Adds exactly this much input latency. Use the Frame times overlay (stopwatch on the stream bar) to see whether the network is the cause.')}</small>
+                        <small>{t('settings.videoAudio.pacingDescription', 'Off: frames are shown the moment they arrive, so network jitter makes frame times uneven and frames that arrive close together get skipped. Auto: frames are shown on the console\'s own clock, evenly spaced, with just enough delay to cover late frames (usually 5-15 ms). Smooth: more delay, for jittery Wi-Fi. Also switchable live from the Frame times overlay (stopwatch on the stream bar).')}</small>
                     </p>
 
                     { isLinux && (

@@ -1,12 +1,9 @@
 import React from 'react'
 import { Upscaler, UpscalerSettings, UpscalerStatus, SHADERS, loadSettings, saveSettings } from '../../lib/upscaler/upscaler'
-import { useSettings } from '../../context/userContext'
 
 // Attaches the shader upscaler to the stream <video> and renders its settings panel.
 export default function UpscalerMenu({ open, onClose }: { open: boolean; onClose: () => void }) {
     const [settings, setSettings] = React.useState<UpscalerSettings>(loadSettings)
-    const { settings: appSettings } = useSettings()
-    const lowLatency = appSettings.video_vsync === false
     const [status, setStatus] = React.useState<UpscalerStatus | null>(null)
     const upscaler = React.useRef<Upscaler | null>(null)
     const settingsRef = React.useRef(settings)
@@ -22,7 +19,7 @@ export default function UpscalerMenu({ open, onClose }: { open: boolean; onClose
             video = v
             if (!v) return
             try {
-                const u = new Upscaler(v, settingsRef.current, lowLatency)
+                const u = new Upscaler(v, settingsRef.current)
                 u.onStatus = setStatus
                 upscaler.current = u
             } catch (e) {
@@ -37,7 +34,7 @@ export default function UpscalerMenu({ open, onClose }: { open: boolean; onClose
             upscaler.current?.destroy()
             upscaler.current = null
         }
-    }, [lowLatency]) // the canvas context type can't change, so rebuild it
+    }, [])
 
     const update = (patch: Partial<UpscalerSettings>) => {
         const next = { ...settings, ...patch }

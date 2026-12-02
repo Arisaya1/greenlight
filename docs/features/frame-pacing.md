@@ -1,58 +1,56 @@
-# Frame pacing: VSync, smoothing buffer, VA-API, and a frame-time overlay
+# Frame pacing: even frame times, no skipped frames
 
 Branch: `feat/frame-pacing` (on top of `feat/glsl-upscaler`)
 
 ## The problem
 
-Frame times while streaming were uneven. On the Flatpak build the longest gap between two frames ranged from 33 ms to 70 ms. At 60 fps a frame is due every 16.7 ms, so that means 2 to 4 frames in a row never showed up.
+The stream decodes at a steady 60 fps, but the screen showed ~50-55 fps, with uneven frame times and lots of skipped frames. On the Flatpak build the longest gap between frames ranged from 33 to 70 ms.
 
-## Gaps of 33-70 ms are stalls, not VSync
+## What was actually happening
 
-There are two different kinds of uneven frame times:
+I sampled a live 1080p60 home stream per frame (240 Hz display, Windows dev build):
 
-| Symptom | Gap size | Cause | VSync/VRR helps? |
+- Decoder: 60.0 fps, 0 frames dropped. Decoding is fine.
+- **Frames reached the screen ~5 ms after they arrived from the network, nearly constant.** Chromium shows each frame the moment it's decoded, so network timing goes straight to the screen. Frames arrived 7-27 ms apart instead of 16.7 ms.
+- **Skipped frames:** when two frames arrive close together, the newer replaces the older before the compositor shows it. In one 10 s sample, 26 decoded frames were never shown.
+- The WebRTC jitter buffer held frames for only ~3 ms. xCloud requests zero playout delay, which puts Chromium in a "render immediately" mode. Setting `RTCRtpReceiver.jitterBufferTarget` (tested live at 10 and 25 ms) changed nothing in that mode.
+- `VideoFrame.timestamp` follows the arrival time too, but `VideoFrame.metadata().rtpTimestamp` carries the console's own clock: a perfect 16/17 ms cadence.
+
+VSync was tried first and dropped: it added latency without touching the cause.
+
+## The fix: a frame pacer (`renderer/lib/framepacer.ts`)
+
+1. Reads decoded frames from a clone of the stream's video track with `MediaStreamTrackProcessor`.
+2. Maps each frame's RTP timestamp onto the local clock. The base is the earliest any frame has arrived over the last 3 s, adjusted slowly for clock drift.
+3. Shows each frame at `its RTP time + base + delay` on a canvas over the video, in `requestAnimationFrame`. The `<video>` keeps playing underneath at opacity 0, so input, sizing and the existing code paths are unchanged.
+4. The delay adapts to how late frames really arrive. It grows at once when needed and shrinks by ~6 ms/s:
+   - **Auto:** covers 90% of late frames, at most 33 ms. A frame later than that is shown as soon as it arrives, never skipped.
+   - **Smooth:** covers 99%, at most 100 ms, for bad Wi-Fi.
+5. It never skips a frame unless it falls more than two frames behind (e.g. the window was hidden), then catches up.
+
+With the upscaler on, the pacer hands each frame to the upscaler (`pacerBridge`) at its scheduled time, so upscaled output is paced too.
+
+### Measured (same live stream, network jitter ~±12 ms at the time)
+
+| | Off (stock) | Auto | Smooth |
 |---|---|---|---|
-| Judder | 1 refresh (e.g. 13.9 / 20.8 ms on 144 Hz) | display refresh isn't a multiple of the stream fps | VRR (G-Sync/FreeSync) yes, VSync no |
-| Stalls | 2+ frames (33-70 ms) | a frame got stuck: network, decoder, or the app's main thread | no |
+| On screen | 50 fps | 60 fps | 60 fps |
+| Frame time | 20.0 ± 10.4 ms | 16.7 ± 4.5 ms | 16.7 ± 1.1 ms |
+| Worst 1% / max | 54 / 67 ms | 38 / 46 ms | 21 / 21 ms |
+| Skipped (per 240 frames) | 49 | 0-1 | 0 |
+| Added latency | – | ~15-18 ms | ~43-50 ms |
 
-The 33-70 ms gaps are stalls. A VSync toggle alone can't fix them, so this branch also measures where each stall comes from.
+On a calmer network (earlier sample, jitter ~±5 ms), Auto would need much less delay.
 
-## What's in this branch
+## Other changes
 
-### Frame times overlay (stopwatch button on the stream bar)
+- **Frame times overlay** (stopwatch on the stream bar): a frame-time graph with network arrival overlaid. Stats: on-screen fps, mean ± std, worst 1 %, max, added latency, and skipped frames. Stalls over two frames are split into network / main thread / decode. It also shows the decoder (hardware or software) and a plain-text list of causes. An Off/Auto/Smooth switch at the top changes pacing for the current stream.
+- **Settings › Video › Frame pacing:** Off / Auto / Smooth, the default for new streams. Defaults to Off, so stock behavior is unchanged until you opt in.
+- **Linux: Hardware video decoding (VA-API)**, off by default, needs a restart. Chromium decodes in software on Linux without these feature flags, and the Flatpak never set them. A CPU decoder falling behind is a likely cause of the Flatpak's 33-70 ms stalls. The overlay's Decoder line says whether this applies.
+- The debug panel's stats loop ran `getStats()` and rebuilt its charts 30× a second even while hidden. It now skips when the panel is closed.
 
-- A graph of the last 240 frame-to-screen intervals, colored by how far each is from the frame budget, with network arrival overlaid as a line.
-- Stream fps, on-screen fps, display Hz, mean ± std dev, worst 1 %, max.
-- **Stall attribution:** every gap over 2× the budget is assigned to one of:
-  - **net**: the frame itself arrived late (`receiveTime` gap from `requestVideoFrameCallback`)
-  - **app**: it arrived on time but a long task blocked the main thread (`PerformanceObserver('longtask')`)
-  - **decode**: it arrived on time and nothing blocked the page, so the decoder or compositor was late
-- **Decoder:** `decoderImplementation` and `powerEfficientDecoder` from WebRTC stats, i.e. whether video is decoded on the GPU or the CPU.
-- A list of likely causes in plain text, worst first.
+## Notes / limits
 
-It only measures while it's open.
-
-### Settings › Video › Frame pacing
-
-- **VSync** (default on). Off adds `--disable-gpu-vsync --disable-frame-rate-limit`, so frames are presented when ready. With a G-Sync/FreeSync display in fullscreen, the refresh then follows the stream. Without VRR, off only adds tearing. Needs a restart, and the toggle offers one.
-- **Smoothing buffer** (Off/16/33/50/100 ms). Sets `RTCRtpReceiver.jitterBufferTarget` on the video and audio receivers (audio too, so lip sync holds). It evens out frames that arrive unevenly over the network, at exactly that much added latency. Applied live.
-- **Hardware video decoding (VA-API)** (Linux only, default off). Adds `--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder`. Chromium decodes in software on Linux without these flags, and the Flatpak never set them (the old `VaapiVideoDecoder` line in `application.ts` is commented out). It's off by default because some driver stacks give a black or corrupt picture. Needs a restart.
-
-### Fixes for frame-time spikes
-
-- The debug panel's stats loop called `getStats()` 30 times a second and rebuilt three 1200-entry arrays plus two uPlot charts each time, **even while the panel was hidden**. That was steady main-thread work during every stream. It now skips when the panel is closed.
-- The upscaler canvas was created with `desynchronized: true`, which presents it outside the compositor's vsync, so it could tear and drift against the page. It now follows the VSync setting (desynchronized only when VSync is off).
-
-## Likely cause on the Flatpak
-
-Software decoding is the prime suspect: no VA-API flags, and gaps of 2-4 frames. To confirm, open the overlay during a stream:
-
-- **Decoder** says *software* and stalls are counted under **decode** → turn on VA-API and restart.
-- Stalls are under **net** → raise the smoothing buffer, or use a wired connection.
-- Stalls are under **app** → something on the page is blocking. Check whether the debug panel is open.
-
-## Not verified
-
-- Not run on Linux/Flatpak or against a live stream from this change. The diagnosis logic was checked against synthetic reports, and the renderer type-checks.
-- The VA-API feature names are the ones current Chromium uses on Linux. Whether they work depends on the GPU driver inside the Flatpak (the manifest ships patched Mesa in `/app/extralib`).
-- The Flatpak only has `--socket=fallback-x11`, so on a Wayland desktop it runs through XWayland. That can add its own presentation hiccups, and VRR under XWayland depends on the compositor.
+- The overlay's pacing switch doesn't save to settings. Saving settings mid-stream re-renders the stream page, whose `useEffect` has no dependency list and re-binds the player (pre-existing).
+- 60 fps on a display that isn't a multiple of 60 (e.g. 144 Hz) still alternates 2/3 refreshes per frame. The overlay says so, and VRR or a 120/240 Hz mode fixes it.
+- Not yet tested: Linux/Flatpak, the VA-API flags, and pacing together with the upscaler on a live stream.

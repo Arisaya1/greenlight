@@ -2,6 +2,7 @@
 // (FSRCNNX, ArtCNN, ...) through WebGL2 on a canvas laid over the video.
 import { parseMpvShader, compilePass, evalRpn, CompiledPass, TexLayout } from './mpvshader'
 import { upscalerProbe } from '../framepacing'
+import { pacerBridge } from '../framepacer'
 
 export interface UpscalerSettings {
     shader: string // file name in /shaders, or 'off'
@@ -136,10 +137,7 @@ export class Upscaler {
     onStatus: ((s: UpscalerStatus) => void) | null = null
     outputOverride: [number, number] | null = null // tests: fixed canvas size
 
-    // lowLatency: present the canvas outside the compositor's vsync (desynchronized).
-    // Saves up to a frame of latency but the canvas can tear and drift against the
-    // rest of the page, so it is only used when VSync is turned off in settings.
-    constructor(video: HTMLVideoElement | HTMLImageElement, settings: UpscalerSettings, lowLatency = false) {
+    constructor(video: HTMLVideoElement | HTMLImageElement, settings: UpscalerSettings) {
         this.video = video
         this.settings = settings
         const canvas = document.createElement('canvas')
@@ -151,7 +149,7 @@ export class Upscaler {
         video.parentElement.style.position = video.parentElement.style.position || 'fixed'
         video.parentElement.appendChild(canvas)
         this.canvas = canvas
-        const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, desynchronized: lowLatency, powerPreference: 'high-performance' })
+        const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, desynchronized: true, powerPreference: 'high-performance' })
         if (!gl) throw new Error('WebGL2 not available')
         if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) {
             throw new Error('float render targets not supported')
@@ -164,13 +162,16 @@ export class Upscaler {
         this.srcTex = this.makeTex(gl.RGBA8, 1, 1, gl.LINEAR)
         this.lumaProg = this.link(LUMA_FS)
         this.composeProg = this.link(COMPOSE_FS)
-        this.ro = new ResizeObserver(() => this.render())
+        // while the frame pacer runs it hands us each frame at its scheduled time
+        // (renderFrame), so the video-driven paths stand down
+        this.ro = new ResizeObserver(() => { if (!pacerBridge.pacer) this.render() })
         this.ro.observe(video)
+        pacerBridge.upscaler = this
         if (video instanceof HTMLVideoElement) {
             const loop = () => {
                 if (this.destroyed) return
                 this.rvfc = video.requestVideoFrameCallback(loop)
-                this.render()
+                if (!pacerBridge.pacer) this.render()
             }
             this.rvfc = video.requestVideoFrameCallback(loop)
         }
@@ -210,6 +211,7 @@ export class Upscaler {
         this.destroyed = true
         upscalerProbe.active = false
         upscalerProbe.gpuMs = null
+        if (pacerBridge.upscaler === this) pacerBridge.upscaler = null
         if (this.video instanceof HTMLVideoElement) this.video.cancelVideoFrameCallback(this.rvfc)
         this.ro.disconnect()
         this.freePasses()
@@ -365,11 +367,21 @@ export class Upscaler {
         return [Math.floor((cw - w) / 2), Math.floor((ch - h) / 2), w, h]
     }
 
-    render() {
+    // Called by the frame pacer. Returns false when the shader is off so the pacer draws the frame itself.
+    renderFrame(frame: VideoFrame): boolean {
+        if (this.destroyed || this.settings.shader === 'off' || this.status.error !== null || this.gl.isContextLost()) {
+            if (this.canvas.style.display !== 'none') this.render() // hides the canvas
+            return false
+        }
+        this.render(frame)
+        return true
+    }
+
+    render(frame?: VideoFrame) {
         if (this.destroyed) return
         const gl = this.gl, v = this.video
-        const vw = v instanceof HTMLVideoElement ? v.videoWidth : v.naturalWidth
-        const vh = v instanceof HTMLVideoElement ? v.videoHeight : v.naturalHeight
+        const vw = frame ? frame.displayWidth : v instanceof HTMLVideoElement ? v.videoWidth : v.naturalWidth
+        const vh = frame ? frame.displayHeight : v instanceof HTMLVideoElement ? v.videoHeight : v.naturalHeight
         const off = this.settings.shader === 'off' || this.status.error !== null
         if (off || !vw || !vh || gl.isContextLost()) {
             this.canvas.style.display = 'none'
@@ -393,7 +405,7 @@ export class Upscaler {
         // upload frame
         gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, v)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, (frame || v) as TexImageSource)
 
         // luma plane
         if (!this.lumaTarget || this.lumaTarget.w !== vw || this.lumaTarget.h !== vh) {

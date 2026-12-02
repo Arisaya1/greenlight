@@ -45,6 +45,7 @@ export interface PacingReport {
     jitterBufferMs: number | null // average time a frame waits in the jitter buffer
     longTaskMs: number // main thread time lost to tasks > 50 ms (last window)
     upscalerGpuMs: number | null
+    pacerDelayMs: number | null // latency the frame pacer adds vs. no pacing, null when off
     causes: string[] // most likely causes, worst first
 }
 
@@ -70,8 +71,15 @@ function median(a: number[]) {
 // Upscaler publishes its GPU cost here so the pacing report can blame it.
 export const upscalerProbe: { gpuMs: number | null; active: boolean } = { gpuMs: null, active: false }
 
+// Set by the frame pacer while it runs: it presents the frames, so its own
+// timings are the ones that reach the screen.
+export const pacerProbe: { samples: FrameSample[] | null; delayMs: number } = { samples: null, delayMs: 0 }
+
 export class FrameTimeMonitor {
-    samples: FrameSample[] = []
+    private ownSamples: FrameSample[] = []
+    get samples(): FrameSample[] {
+        return pacerProbe.samples || this.ownSamples
+    }
     private video: HTMLVideoElement
     private pc: () => RTCPeerConnection | undefined
     private rvfc = 0
@@ -101,13 +109,13 @@ export class FrameTimeMonitor {
             const receive = meta.receiveTime || 0
             const presented = meta.presentedFrames || 0
             if (this.lastDisplay) {
-                this.samples.push({
+                this.ownSamples.push({
                     presentMs: display - this.lastDisplay,
                     receiveMs: receive && this.lastReceive ? receive - this.lastReceive : null,
                     skipped: Math.max(0, presented - this.lastPresented - 1),
                     at: display,
                 })
-                if (this.samples.length > WINDOW) this.samples.shift()
+                if (this.ownSamples.length > WINDOW) this.ownSamples.shift()
             }
             this.lastDisplay = display
             this.lastReceive = receive
@@ -218,6 +226,7 @@ export class FrameTimeMonitor {
             jitterBufferMs: this.stats.jitterBufferMs,
             longTaskMs: Math.round(this.longTasks.reduce((a, x) => a + x.d, 0)),
             upscalerGpuMs: upscalerProbe.active ? upscalerProbe.gpuMs : null,
+            pacerDelayMs: pacerProbe.samples ? pacerProbe.delayMs : null,
             causes: [],
         }
         r.causes = diagnose(r)
@@ -242,7 +251,7 @@ export function diagnose(r: PacingReport): string[] {
                 score: 3 + off * 10,
                 text: `Display cadence: ${r.refreshHz} Hz is not a multiple of ${Math.round(fps)} fps, so frames stay on screen for ${lo} or ${hi} refreshes ` +
                     `(${(lo * 1000 / r.refreshHz).toFixed(1)} / ${(hi * 1000 / r.refreshHz).toFixed(1)} ms). ` +
-                    'VSync can\'t fix this. Use a G-Sync/FreeSync display in fullscreen with VSync off, or set the monitor to a multiple of the stream fps.',
+                    'Set the monitor to a multiple of the stream fps (60/120/180/240 Hz), or use G-Sync/FreeSync in fullscreen.',
             })
         } else if (ratio < 0.97) {
             out.push({ score: 4, text: `Display refresh (${r.refreshHz} Hz) is lower than the stream (${Math.round(fps)} fps), so frames get skipped every second.` })
@@ -274,8 +283,9 @@ export function diagnose(r: PacingReport): string[] {
     if (r.receiveStd !== null && r.receiveStd > 3) {
         out.push({
             score: r.receiveStd / 2,
-            text: `Network: frames arrive unevenly (±${r.receiveStd.toFixed(1)} ms). ` +
-                `Raise "Smoothing buffer" in Settings › Video${r.jitterBufferMs !== null ? ` (now ~${r.jitterBufferMs.toFixed(0)} ms)` : ''}, or use a wired connection.`,
+            text: r.pacerDelayMs !== null
+                ? `Network: frames arrive unevenly (±${r.receiveStd.toFixed(1)} ms). Frame pacing evens it out for ~${r.pacerDelayMs.toFixed(0)} ms of added latency.`
+                : `Network: frames arrive unevenly (±${r.receiveStd.toFixed(1)} ms) and Chromium shows them as they arrive. Turn on Frame pacing to show them evenly.`,
         })
     }
 
@@ -295,35 +305,17 @@ export function diagnose(r: PacingReport): string[] {
     if (r.longTaskMs > 100) {
         out.push({ score: 2 + r.longTaskMs / 200, text: `App busy: the page's main thread was blocked for ${r.longTaskMs} ms in the last 4 s (close the debug panel if it's open).` })
     }
-    if (r.skipped > 2 && !out.length) {
-        out.push({ score: 2, text: `${r.skipped} decoded frames were never shown. The compositor is missing frames: try VSync on, or fullscreen.` })
+    if (r.skipped > 2) {
+        out.push({
+            score: 2,
+            text: r.pacerDelayMs !== null
+                ? `${r.skipped} frames were dropped to catch up (window hidden or a long stall).`
+                : `${r.skipped} decoded frames were never shown: two arrived within one refresh and the newer replaced the older. Frame pacing prevents this.`,
+        })
     }
 
     if (!out.length) {
         return r.presentStd < 2 ? ['Frame pacing looks even.'] : [`Uneven by ±${r.presentStd.toFixed(1)} ms with no single clear cause.`]
     }
     return out.sort((a, b) => b.score - a.score).map(x => x.text)
-}
-
-// Hold frames in the WebRTC jitter buffer for a little longer so they come out
-// at an even rate. Costs exactly that much added latency. 0 = browser default
-// (render each frame as soon as it can be decoded).
-const appliedTo = new WeakMap<RTCRtpReceiver, number>()
-export function applyJitterBuffer(pc: RTCPeerConnection | undefined, ms: number) {
-    if (!pc) return false
-    let applied = false
-    for (const r of pc.getReceivers()) {
-        if (!r.track || (r.track.kind !== 'video' && r.track.kind !== 'audio')) continue
-        if (appliedTo.get(r) === ms) continue // setting it again nudges the buffer, so only on change
-        appliedTo.set(r, ms)
-        // audio gets the same target so lip sync holds
-        if ('jitterBufferTarget' in r) {
-            (r as any).jitterBufferTarget = ms > 0 ? ms : null
-            applied = true
-        } else if ('playoutDelayHint' in r) {
-            (r as any).playoutDelayHint = ms > 0 ? ms / 1000 : null
-            applied = true
-        }
-    }
-    return applied
 }

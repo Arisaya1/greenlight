@@ -58,16 +58,8 @@ export default class Application {
         // ElectronApp.commandLine.appendSwitch('no-sandbox')
         ElectronApp.commandLine.appendSwitch('enable-zero-copy')
 
-        // VSync off: let Chromium present as soon as a frame is ready instead of on the
-        // display's fixed refresh. On its own that only adds tearing, but with a
-        // G-Sync/FreeSync display it lets the refresh follow the stream's frame rate.
-        // GPU switches are read once at startup, so changing this needs a restart.
+        // GPU switches are read once at startup, so this needs a restart to change.
         const savedSettings = { ...defaultSettings, ...(this._store.get('settings', {}) as object) }
-        if (savedSettings.video_vsync === false) {
-            console.log(__filename+'[constructor()] VSync disabled by settings')
-            ElectronApp.commandLine.appendSwitch('disable-gpu-vsync')
-            ElectronApp.commandLine.appendSwitch('disable-frame-rate-limit')
-        }
 
         // Linux: Chromium decodes video in software unless VA-API is switched on. A CPU
         // decoder that falls behind on a big frame shows up as 30-70 ms stalls.

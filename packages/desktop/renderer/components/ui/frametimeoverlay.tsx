@@ -1,8 +1,11 @@
 import React from 'react'
 import { FrameTimeMonitor, PacingReport } from '../../lib/framepacing'
+import { PacingMode } from '../../lib/framepacer'
 
 // Frame-time graph + diagnosis, toggled from the gamebar. Only measures while open.
-export default function FrameTimeOverlay({ open, xPlayer, onClose }: { open: boolean; xPlayer: any; onClose: () => void }) {
+export default function FrameTimeOverlay({ open, xPlayer, onClose, pacing, onPacing }: {
+    open: boolean; xPlayer: any; onClose: () => void; pacing: PacingMode; onPacing: (m: PacingMode) => void
+}) {
     const canvas = React.useRef<HTMLCanvasElement | null>(null)
     const [report, setReport] = React.useState<PacingReport | null>(null)
     const fpsRef = React.useRef(60)
@@ -85,6 +88,14 @@ export default function FrameTimeOverlay({ open, xPlayer, onClose }: { open: boo
                 <strong>Frame times</strong>
                 <button className="frametime_close" title="Close" onClick={onClose}><i className="fa-solid fa-xmark"></i></button>
             </div>
+            <div className="frametime_seg">
+                <span>Frame pacing</span>
+                {(['off', 'auto', 'smooth'] as PacingMode[]).map(m => (
+                    <button key={m} className={pacing === m ? 'on' : ''} onClick={() => onPacing(m)}>
+                        {m === 'off' ? 'Off' : m === 'auto' ? 'Auto' : 'Smooth'}
+                    </button>
+                ))}
+            </div>
             <canvas ref={canvas} width={480} height={110} />
             <div className="frametime_legend">
                 <span><i style={{ background: '#2fb36b' }} />on screen (even)</span>
@@ -101,8 +112,9 @@ export default function FrameTimeOverlay({ open, xPlayer, onClose }: { open: boo
                     <span>Stalls (&gt;2 frames)</span><b>{r.spikes} · net {r.spikeCauses.network} · app {r.spikeCauses.mainThread} · decode {r.spikeCauses.decodeRender}</b>
                     <span>Decoder</span><b>{r.decoder || '–'}{r.hardwareDecode === null ? '' : r.hardwareDecode ? ' (hardware)' : ' (software)'}</b>
                     <span>Network jitter</span><b>± {fmt(r.receiveStd)} ms</b>
-                    <span>Jitter buffer</span><b>{fmt(r.jitterBufferMs, 0)} ms</b>
-                    <span>Skipped / dropped</span><b>{r.skipped} / {r.decodeDropped}</b>
+                    <span>Added latency</span><b>{r.pacerDelayMs === null ? 'off' : fmt(r.pacerDelayMs) + ' ms'}</b>
+                    <span>Skipped (last {r.frames})</span><b>{r.skipped}</b>
+                    <span>Decoder drops (1 s)</span><b>{r.decodeDropped}</b>
                     {r.upscalerGpuMs !== null && (<React.Fragment><span>Upscaler GPU</span><b>{fmt(r.upscalerGpuMs)} ms</b></React.Fragment>)}
                 </div>
             )}

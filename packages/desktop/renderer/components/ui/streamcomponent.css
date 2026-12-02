@@ -276,3 +276,19 @@ div#component_frametime_overlay .frametime_causes {
     line-height: 1.4;
 }
 div#component_frametime_overlay .frametime_causes li { margin-bottom: 4px; }
+div#component_frametime_overlay .frametime_seg {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+}
+div#component_frametime_overlay .frametime_seg span { opacity: 0.6; margin-right: auto; }
+div#component_frametime_overlay .frametime_seg button {
+    background: transparent;
+    border: 1px solid #444444;
+    color: inherit;
+    border-radius: 4px;
+    padding: 3px 10px;
+    cursor: pointer;
+}
+div#component_frametime_overlay .frametime_seg button.on { background: #008746; border-color: #008746; }
