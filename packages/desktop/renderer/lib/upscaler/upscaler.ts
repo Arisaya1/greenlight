@@ -1,6 +1,7 @@
 // Real-time luma upscaler for the stream <video>, running mpv user shaders
 // (FSRCNNX, ArtCNN, ...) through WebGL2 on a canvas laid over the video.
 import { parseMpvShader, compilePass, evalRpn, CompiledPass, TexLayout } from './mpvshader'
+import { upscalerProbe } from '../framepacing'
 
 export interface UpscalerSettings {
     shader: string // file name in /shaders, or 'off'
@@ -135,7 +136,10 @@ export class Upscaler {
     onStatus: ((s: UpscalerStatus) => void) | null = null
     outputOverride: [number, number] | null = null // tests: fixed canvas size
 
-    constructor(video: HTMLVideoElement | HTMLImageElement, settings: UpscalerSettings) {
+    // lowLatency: present the canvas outside the compositor's vsync (desynchronized).
+    // Saves up to a frame of latency but the canvas can tear and drift against the
+    // rest of the page, so it is only used when VSync is turned off in settings.
+    constructor(video: HTMLVideoElement | HTMLImageElement, settings: UpscalerSettings, lowLatency = false) {
         this.video = video
         this.settings = settings
         const canvas = document.createElement('canvas')
@@ -147,7 +151,7 @@ export class Upscaler {
         video.parentElement.style.position = video.parentElement.style.position || 'fixed'
         video.parentElement.appendChild(canvas)
         this.canvas = canvas
-        const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, desynchronized: true, powerPreference: 'high-performance' })
+        const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, desynchronized: lowLatency, powerPreference: 'high-performance' })
         if (!gl) throw new Error('WebGL2 not available')
         if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) {
             throw new Error('float render targets not supported')
@@ -204,6 +208,8 @@ export class Upscaler {
 
     destroy() {
         this.destroyed = true
+        upscalerProbe.active = false
+        upscalerProbe.gpuMs = null
         if (this.video instanceof HTMLVideoElement) this.video.cancelVideoFrameCallback(this.rvfc)
         this.ro.disconnect()
         this.freePasses()
@@ -503,6 +509,8 @@ export class Upscaler {
     private lastEmit = 0
     private emit(force = false) {
         const now = performance.now()
+        upscalerProbe.active = this.status.active
+        upscalerProbe.gpuMs = this.status.gpuMs
         if (this.onStatus && (force || now - this.lastEmit > 500)) {
             this.lastEmit = now
             this.onStatus({ ...this.status })

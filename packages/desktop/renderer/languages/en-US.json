@@ -150,7 +150,16 @@
         "forceLowResLabel": "Force low resolution video",
         "forceLowResDescription": "(This option is useful on the Steam Deck and enables the application to render in a low resolution so FSR can be enabled.)",
         "audioTitle": "Audio",
-        "disableAudioLabel": "Disable audio"
+        "disableAudioLabel": "Disable audio",
+        "pacingTitle": "Frame pacing",
+        "vsyncLabel": "VSync",
+        "vsyncDescription": "On: frames are shown on the display's refresh, no tearing. Off: frames are shown as soon as they are ready. Turn it off with a G-Sync/FreeSync display in fullscreen so the refresh follows the stream; without one, off only adds tearing. Needs a restart.",
+        "jitterBufferLabel": "Smoothing buffer",
+        "jitterBufferOff": "Off (lowest latency)",
+        "jitterBufferDescription": "Holds frames a little longer so they come out at an even rate when the network delivers them unevenly. Adds exactly this much input latency. Use the Frame times overlay (stopwatch on the stream bar) to see whether the network is the cause.",
+        "vaapiLabel": "Hardware video decoding (VA-API)",
+        "vaapiDescription": "On Linux the stream is decoded on the CPU unless this is on, which causes stalls of 30-70 ms. If video goes black or corrupt after turning it on, your GPU driver does not support it: turn it off again. Needs a restart.",
+        "restartConfirm": "This takes effect after a restart. Restart Greenlight now?"
       },
 
       "webUI": {

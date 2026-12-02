@@ -38,6 +38,10 @@ export const defaultSettings = {
     app_lowresolution: false,
 
     video_enabled: true,
+    // Frame pacing
+    video_vsync: true, // false = Chromium renders uncapped (lets G-Sync/FreeSync follow the stream). Needs a restart.
+    video_jitter_buffer_ms: 0, // extra WebRTC jitter buffer to even out frame arrival. 0 = browser default
+    video_vaapi: false, // Linux: VA-API hardware video decoding (Chromium decodes in software there by default). Needs a restart.
     audio_enabled: true,
 
     // WebUI
