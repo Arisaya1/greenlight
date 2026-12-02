@@ -1,29 +1,31 @@
-// Real-time luma upscaler for the stream <video>, running mpv user shaders
-// (FSRCNNX, ArtCNN, ...) through WebGL2 on a canvas laid over the video.
-import { parseMpvShader, compilePass, evalRpn, CompiledPass, TexLayout } from './mpvshader'
+// Real-time upscaler/sharpener for the stream <video>: AMD FidelityFX Super Resolution 1
+// (EASU + RCAS) in WebGL2, drawn on a canvas laid over the video.
+//
+// Game streams are mostly soft because of video compression, not because they are low
+// resolution, so the work is split:
+//   - EASU (edge-adaptive upsampling) only runs when the video is shown larger than it is
+//     encoded, e.g. a 720p stream in a 1080p window or a 1080p stream on a 1440p screen.
+//   - RCAS (contrast-adaptive sharpening) always runs, at the output size when upscaling
+//     and at the stream's own size otherwise.
+// Both are ported from ffx_fsr1.h (MIT, Copyright (c) 2021 Advanced Micro Devices, Inc.).
 import { upscalerProbe } from '../framepacing'
 import { pacerBridge } from '../framepacer'
 
 export interface UpscalerSettings {
-    shader: string // file name in /shaders, or 'off'
-    mode: 'auto' | 'always' // auto = respect the shader's WHEN (only when actually upscaling)
-    scaler: 'catmull' | 'bilinear' // final resample of the upscaled luma to screen size
-    strength: number // 0..2: how much of the shader's added detail to apply (1 = shader as-is)
+    enabled: boolean
+    sharpness: number // 0..1: RCAS strength, 1 = AMD's maximum (0 stops), 0 = no sharpening
+    denoise: boolean // RCAS noise guard: sharpen less where the picture is grainy or blocky
+    compare: boolean // split screen: original on the left, FSR on the right
     stats: boolean
 }
 
-export const SHADERS: { file: string; label: string; note: string }[] = [
-    // frame costs measured on a GTX 1070 (WebGL2/ANGLE)
-    { file: 'FSRCNNX_x2_8-0-4-1.glsl', label: 'FSRCNNX x2 8-0-4-1', note: '~12 ms/frame on a 720p stream, ~24 ms on 1080p' },
-    { file: 'ArtCNN_C4F16.glsl', label: 'ArtCNN C4F16', note: 'Sharper. ~16 ms on 720p, ~38 ms on 1080p' },
-    { file: 'ArtCNN_C4F32.glsl', label: 'ArtCNN C4F32', note: 'Best, ~57 ms on 720p. Not 60 fps on a 1070' },
-]
-
-export const DEFAULT_SETTINGS: UpscalerSettings = { shader: 'off', mode: 'auto', scaler: 'catmull', strength: 1, stats: false }
-const STORAGE_KEY = 'greenlight.upscaler'
+export const DEFAULT_SETTINGS: UpscalerSettings = { enabled: false, sharpness: 0.6, denoise: true, compare: false, stats: false }
+const STORAGE_KEY = 'greenlight.upscaler.fsr'
+const OLD_STORAGE_KEY = 'greenlight.upscaler' // CNN shader settings from before FSR
 
 export function loadSettings(): UpscalerSettings {
     try {
+        localStorage.removeItem(OLD_STORAGE_KEY)
         return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') }
     } catch {
         return { ...DEFAULT_SETTINGS }
@@ -34,8 +36,8 @@ export function saveSettings(s: UpscalerSettings) {
 }
 
 export interface UpscalerStatus {
-    active: boolean // shader passes ran on the last frame
-    loading: boolean // shader still compiling
+    active: boolean // drew an FSR frame last time
+    upscaling: boolean // EASU ran (output larger than the stream)
     error: string | null
     inSize: [number, number]
     outSize: [number, number]
@@ -46,70 +48,176 @@ export interface UpscalerStatus {
 const VS = `#version 300 es
 in vec2 a; void main() { gl_Position = vec4(a, 0.0, 1.0); }`
 
-const LUMA_FS = `#version 300 es
+// EASU: 12-tap edge-adaptive Lanczos-like upsampler. Reads and writes in texture order
+// (row 0 = top of the picture), so fragment row y is output row y.
+export const EASU_FS = `#version 300 es
 precision highp float;
+precision highp int;
 uniform sampler2D src;
+uniform vec4 con0; // in/out scale xy, half-pixel offset zw
 out vec4 o;
+
+ivec2 maxP;
+vec3 tap(ivec2 p) { return texelFetch(src, clamp(p, ivec2(0), maxP), 0).rgb; }
+float luma2(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }
+
+void setF(inout vec2 dir, inout float len, vec2 pp, int corner,
+          float lA, float lB, float lC, float lD, float lE) {
+    float w = corner == 0 ? (1.0 - pp.x) * (1.0 - pp.y)
+            : corner == 1 ? pp.x * (1.0 - pp.y)
+            : corner == 2 ? (1.0 - pp.x) * pp.y
+            : pp.x * pp.y;
+    float dc = lD - lC, cb = lC - lB;
+    float lenX = 1.0 / max(max(abs(dc), abs(cb)), 1e-8);
+    float dirX = lD - lB;
+    dir.x += dirX * w;
+    lenX = clamp(abs(dirX) * lenX, 0.0, 1.0);
+    len += lenX * lenX * w;
+    float ec = lE - lC, ca = lC - lA;
+    float lenY = 1.0 / max(max(abs(ec), abs(ca)), 1e-8);
+    float dirY = lE - lA;
+    dir.y += dirY * w;
+    lenY = clamp(abs(dirY) * lenY, 0.0, 1.0);
+    len += lenY * lenY * w;
+}
+
+void tapF(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len, float lob, float clp, vec3 c) {
+    vec2 v = vec2(off.x * dir.x + off.y * dir.y, off.x * -dir.y + off.y * dir.x) * len;
+    float d2 = min(v.x * v.x + v.y * v.y, clp);
+    float wB = 0.4 * d2 - 1.0;
+    float wA = lob * d2 - 1.0;
+    wB *= wB;
+    wA *= wA;
+    wB = 1.5625 * wB - 0.5625;
+    float w = wB * wA;
+    aC += c * w;
+    aW += w;
+}
+
 void main() {
-    vec3 c = texelFetch(src, ivec2(gl_FragCoord.xy), 0).rgb;
-    o = vec4(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0, 0.0, 1.0);
+    maxP = textureSize(src, 0) - 1;
+    vec2 pp = floor(gl_FragCoord.xy) * con0.xy + con0.zw;
+    vec2 fp = floor(pp);
+    pp -= fp;
+    ivec2 i0 = ivec2(fp);
+    //    b c
+    //  e f g h
+    //  i j k l
+    //    n o
+    vec3 bC = tap(i0 + ivec2(0, -1)), cC = tap(i0 + ivec2(1, -1));
+    vec3 eC = tap(i0 + ivec2(-1, 0)), fC = tap(i0), gC = tap(i0 + ivec2(1, 0)), hC = tap(i0 + ivec2(2, 0));
+    vec3 iC = tap(i0 + ivec2(-1, 1)), jC = tap(i0 + ivec2(0, 1)), kC = tap(i0 + ivec2(1, 1)), lC = tap(i0 + ivec2(2, 1));
+    vec3 nC = tap(i0 + ivec2(0, 2)), oC = tap(i0 + ivec2(1, 2));
+    float bL = luma2(bC), cL = luma2(cC), eL = luma2(eC), fL = luma2(fC), gL = luma2(gC), hL = luma2(hC);
+    float iL = luma2(iC), jL = luma2(jC), kL = luma2(kC), lL = luma2(lC), nL = luma2(nC), oL = luma2(oC);
+
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    setF(dir, len, pp, 0, bL, eL, fL, gL, jL);
+    setF(dir, len, pp, 1, cL, fL, gL, hL, kL);
+    setF(dir, len, pp, 2, fL, iL, jL, kL, nL);
+    setF(dir, len, pp, 3, gL, jL, kL, lL, oL);
+
+    vec2 dir2 = dir * dir;
+    float dirR = dir2.x + dir2.y;
+    bool zro = dirR < 1.0 / 32768.0;
+    dirR = zro ? 1.0 : inversesqrt(dirR);
+    dir.x = zro ? 1.0 : dir.x;
+    dir *= dirR;
+    len = len * 0.5;
+    len *= len;
+    float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    float clp = 1.0 / lob;
+
+    vec3 aC = vec3(0.0);
+    float aW = 0.0;
+    tapF(aC, aW, vec2( 0.0, -1.0) - pp, dir, len2, lob, clp, bC);
+    tapF(aC, aW, vec2( 1.0, -1.0) - pp, dir, len2, lob, clp, cC);
+    tapF(aC, aW, vec2(-1.0,  1.0) - pp, dir, len2, lob, clp, iC);
+    tapF(aC, aW, vec2( 0.0,  1.0) - pp, dir, len2, lob, clp, jC);
+    tapF(aC, aW, vec2( 0.0,  0.0) - pp, dir, len2, lob, clp, fC);
+    tapF(aC, aW, vec2(-1.0,  0.0) - pp, dir, len2, lob, clp, eC);
+    tapF(aC, aW, vec2( 1.0,  1.0) - pp, dir, len2, lob, clp, kC);
+    tapF(aC, aW, vec2( 2.0,  1.0) - pp, dir, len2, lob, clp, lC);
+    tapF(aC, aW, vec2( 2.0,  0.0) - pp, dir, len2, lob, clp, hC);
+    tapF(aC, aW, vec2( 1.0,  0.0) - pp, dir, len2, lob, clp, gC);
+    tapF(aC, aW, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, oC);
+    tapF(aC, aW, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, nC);
+
+    // deringing: clamp to the 2x2 around the sample point
+    vec3 mn = min(min(fC, gC), min(jC, kC));
+    vec3 mx = max(max(fC, gC), max(jC, kC));
+    o = vec4(clamp(aC / aW, mn, mx), 1.0);
 }`
 
-// Recombine: chroma from bilinear source, luma from the upscaled plane.
-const COMPOSE_FS = `#version 300 es
+// RCAS: 5-tap sharpener whose strength is limited per pixel so it can't clip or ring.
+export const RCAS_FS = `#version 300 es
 precision highp float;
+precision highp int;
 uniform sampler2D src;
-uniform sampler2D luma;
-uniform vec2 lumaSize;
-uniform sampler2D lumaBase; // luma before the shader ran
-uniform vec2 lumaBaseSize;
-uniform float strength;
-uniform vec4 rect;
-uniform int useLuma;
-uniform int catmull;
+uniform float sharp; // exp2(-stops), 0 = off
+uniform int denoise;
 out vec4 o;
-float lumaCatmull(sampler2D luma, vec2 lumaSize, vec2 uv) {
-    vec2 p = uv * lumaSize - 0.5;
-    vec2 f = fract(p);
-    vec2 c = (floor(p) + 0.5) / lumaSize;
-    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    vec2 w3 = f * f * (-0.5 + 0.5 * f);
-    vec2 w12 = w1 + w2;
-    vec2 t = 1.0 / lumaSize;
-    vec2 p0 = c - t, p3 = c + 2.0 * t, p12 = c + w2 / w12 * t;
-    float r = 0.0;
-    r += texture(luma, vec2(p0.x, p0.y)).r * w0.x * w0.y;
-    r += texture(luma, vec2(p12.x, p0.y)).r * w12.x * w0.y;
-    r += texture(luma, vec2(p3.x, p0.y)).r * w3.x * w0.y;
-    r += texture(luma, vec2(p0.x, p12.y)).r * w0.x * w12.y;
-    r += texture(luma, vec2(p12.x, p12.y)).r * w12.x * w12.y;
-    r += texture(luma, vec2(p3.x, p12.y)).r * w3.x * w12.y;
-    r += texture(luma, vec2(p0.x, p3.y)).r * w0.x * w3.y;
-    r += texture(luma, vec2(p12.x, p3.y)).r * w12.x * w3.y;
-    r += texture(luma, vec2(p3.x, p3.y)).r * w3.x * w3.y;
-    return r;
-}
+#define RCAS_LIMIT (0.25 - (1.0 / 16.0))
+
+void main() {
+    ivec2 mx = textureSize(src, 0) - 1;
+    ivec2 sp = ivec2(gl_FragCoord.xy);
+    //    b
+    //  d e f
+    //    h
+    vec3 b = texelFetch(src, clamp(sp + ivec2(0, -1), ivec2(0), mx), 0).rgb;
+    vec3 d = texelFetch(src, clamp(sp + ivec2(-1, 0), ivec2(0), mx), 0).rgb;
+    vec3 e = texelFetch(src, sp, 0).rgb;
+    vec3 f = texelFetch(src, clamp(sp + ivec2(1, 0), ivec2(0), mx), 0).rgb;
+    vec3 h = texelFetch(src, clamp(sp + ivec2(0, 1), ivec2(0), mx), 0).rgb;
+
+    vec3 mn4 = min(min(b, d), min(f, h));
+    vec3 mx4 = max(max(b, d), max(f, h));
+    vec3 hitMin = min(mn4, e) / (4.0 * mx4 + 1e-5);
+    vec3 hitMax = (1.0 - max(mx4, e)) / (4.0 * mn4 - 4.0 - 1e-5);
+    vec3 lobeRGB = max(-hitMin, hitMax);
+    float lobe = max(-RCAS_LIMIT, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharp;
+
+    if (denoise == 1) {
+        float bL = b.b * 0.5 + (b.r * 0.5 + b.g);
+        float dL = d.b * 0.5 + (d.r * 0.5 + d.g);
+        float eL = e.b * 0.5 + (e.r * 0.5 + e.g);
+        float fL = f.b * 0.5 + (f.r * 0.5 + f.g);
+        float hL = h.b * 0.5 + (h.r * 0.5 + h.g);
+        float nz = 0.25 * (bL + dL + fL + hL) - eL;
+        float range = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);
+        nz = clamp(abs(nz) / max(range, 1e-5), 0.0, 1.0);
+        lobe *= -0.5 * nz + 1.0;
+    }
+
+    o = vec4(clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0), 1.0);
+}`
+
+// Present: place the FSR image in the letterbox rect (flipping to screen order), with an
+// optional split against the plain bilinear video for comparison.
+const PRESENT_FS = `#version 300 es
+precision highp float;
+uniform sampler2D img; // FSR output
+uniform sampler2D src; // original frame
+uniform vec4 rect; // x, y (bottom origin), w, h in canvas pixels
+uniform float split; // canvas x where FSR starts, or < 0 for no split
+out vec4 o;
 void main() {
     vec2 uv = (gl_FragCoord.xy - rect.xy) / rect.zw;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
     uv.y = 1.0 - uv.y;
-    vec3 rgb = texture(src, uv).rgb;
-    if (useLuma == 1) {
-        float yLo = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-        float yHi = catmull == 1 ? lumaCatmull(luma, lumaSize, uv) : texture(luma, uv).r;
-        if (strength != 1.0) {
-            // scale the detail the shader added on top of a plain upscale of the same luma
-            float yBase = catmull == 1 ? lumaCatmull(lumaBase, lumaBaseSize, uv) : texture(lumaBase, uv).r;
-            yHi = yBase + strength * (yHi - yBase);
-        }
-        rgb += clamp(yHi, 0.0, 1.0) - yLo;
+    if (split >= 0.0) {
+        float dx = gl_FragCoord.x - split;
+        if (abs(dx) < 1.0) { o = vec4(1.0, 1.0, 1.0, 1.0); return; }
+        if (dx < 0.0) { o = vec4(texture(src, uv).rgb, 1.0); return; }
     }
-    o = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+    o = vec4(texture(img, uv).rgb, 1.0);
 }`
 
-interface Target { fbo: WebGLFramebuffer; texs: WebGLTexture[]; w: number; h: number }
+interface Target { fbo: WebGLFramebuffer; tex: WebGLTexture; w: number; h: number }
 interface Prog { prog: WebGLProgram; loc: Record<string, WebGLUniformLocation | null> }
 
 export class Upscaler {
@@ -119,13 +227,11 @@ export class Upscaler {
     private settings: UpscalerSettings
     private vbo: WebGLBuffer
     private srcTex: WebGLTexture
-    private lumaProg: Prog
-    private composeProg: Prog
-    private passes: CompiledPass[] = []
-    private passProgs: Prog[] = []
-    private targets: (Target | null)[] = []
-    private lumaTarget: Target | null = null
-    private loadToken = 0
+    private easuProg: Prog
+    private rcasProg: Prog
+    private presentProg: Prog
+    private easuTarget: Target | null = null
+    private rcasTarget: Target | null = null
     private rvfc = 0
     private ro: ResizeObserver
     private destroyed = false
@@ -133,13 +239,13 @@ export class Upscaler {
     private queries: WebGLQuery[] = []
     private frames = 0
     private fpsT0 = performance.now()
-    status: UpscalerStatus = { active: false, loading: false, error: null, inSize: [0, 0], outSize: [0, 0], fps: 0, gpuMs: null }
+    status: UpscalerStatus = { active: false, upscaling: false, error: null, inSize: [0, 0], outSize: [0, 0], fps: 0, gpuMs: null }
     onStatus: ((s: UpscalerStatus) => void) | null = null
     outputOverride: [number, number] | null = null // tests: fixed canvas size
 
     constructor(video: HTMLVideoElement | HTMLImageElement, settings: UpscalerSettings) {
         this.video = video
-        this.settings = settings
+        this.settings = { ...settings }
         const canvas = document.createElement('canvas')
         canvas.id = 'component_streamcomponent_upscaler'
         Object.assign(canvas.style, {
@@ -151,17 +257,15 @@ export class Upscaler {
         this.canvas = canvas
         const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, desynchronized: true, powerPreference: 'high-performance' })
         if (!gl) throw new Error('WebGL2 not available')
-        if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) {
-            throw new Error('float render targets not supported')
-        }
         this.gl = gl
         this.timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2')
         this.vbo = gl.createBuffer()
         gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo)
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW)
-        this.srcTex = this.makeTex(gl.RGBA8, 1, 1, gl.LINEAR)
-        this.lumaProg = this.link(LUMA_FS)
-        this.composeProg = this.link(COMPOSE_FS)
+        this.srcTex = this.makeTex(1, 1)
+        this.easuProg = this.link(EASU_FS)
+        this.rcasProg = this.link(RCAS_FS)
+        this.presentProg = this.link(PRESENT_FS)
         // while the frame pacer runs it hands us each frame at its scheduled time
         // (renderFrame), so the video-driven paths stand down
         this.ro = new ResizeObserver(() => { if (!pacerBridge.pacer) this.render() })
@@ -175,34 +279,13 @@ export class Upscaler {
             }
             this.rvfc = video.requestVideoFrameCallback(loop)
         }
-        this.apply(settings)
+        this.render()
+        this.emit(true)
     }
 
-    async apply(settings: UpscalerSettings) {
-        const prev = this.settings.shader
+    apply(settings: UpscalerSettings) {
         this.settings = { ...settings }
-        if (settings.shader !== prev || this.passes.length === 0) {
-            const token = ++this.loadToken
-            this.freePasses()
-            this.status.error = null
-            if (settings.shader !== 'off') {
-                try {
-                    const src = await (await fetch('/shaders/' + settings.shader)).text()
-                    if (token !== this.loadToken) return
-                    this.status.loading = true
-                    this.emit(true)
-                    const ok = await this.buildPasses(src, token)
-                    if (!ok) return
-                    this.status.loading = false
-                } catch (e) {
-                    if (token !== this.loadToken) return
-                    console.error('[upscaler] failed to load', settings.shader, e)
-                    this.status.error = String(e && e.message || e)
-                    this.status.loading = false
-                    this.freePasses()
-                }
-            }
-        }
+        this.status.error = null
         this.render()
         this.emit(true)
     }
@@ -214,84 +297,44 @@ export class Upscaler {
         if (pacerBridge.upscaler === this) pacerBridge.upscaler = null
         if (this.video instanceof HTMLVideoElement) this.video.cancelVideoFrameCallback(this.rvfc)
         this.ro.disconnect()
-        this.freePasses()
+        this.freeTarget(this.easuTarget)
+        this.freeTarget(this.rcasTarget)
         const lose = this.gl.getExtension('WEBGL_lose_context')
         if (lose) lose.loseContext()
         this.canvas.remove()
     }
 
     // ---------- GL helpers ----------
-    private makeTex(fmt: number, w: number, h: number, filter: number): WebGLTexture {
+    private makeTex(w: number, h: number): WebGLTexture {
         const gl = this.gl
         const t = gl.createTexture()
         gl.bindTexture(gl.TEXTURE_2D, t)
-        if (fmt === gl.RGBA8) gl.texImage2D(gl.TEXTURE_2D, 0, fmt, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
-        else gl.texStorage2D(gl.TEXTURE_2D, 1, fmt, w, h)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
         return t
     }
 
-    private makeTarget(w: number, h: number, n: number, filter: number): Target {
+    // Reuses `t` when it already has this size.
+    private target(t: Target | null, w: number, h: number): Target {
+        if (t && t.w === w && t.h === h) return t
+        this.freeTarget(t)
         const gl = this.gl
+        const tex = this.makeTex(w, h)
         const fbo = gl.createFramebuffer()
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-        const texs: WebGLTexture[] = []
-        const bufs: number[] = []
-        for (let k = 0; k < n; k++) {
-            const t = this.makeTex(gl.RGBA16F, w, h, filter)
-            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + k, gl.TEXTURE_2D, t, 0)
-            texs.push(t); bufs.push(gl.COLOR_ATTACHMENT0 + k)
-        }
-        gl.drawBuffers(bufs)
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
         const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER)
         if (st !== gl.FRAMEBUFFER_COMPLETE) throw new Error('framebuffer incomplete: 0x' + st.toString(16))
-        return { fbo, texs, w, h }
+        return { fbo, tex, w, h }
     }
 
     private freeTarget(t: Target | null) {
         if (!t) return
-        t.texs.forEach(x => this.gl.deleteTexture(x))
+        this.gl.deleteTexture(t.tex)
         this.gl.deleteFramebuffer(t.fbo)
-    }
-
-    // Compile without blocking the page (big CNN shaders take seconds in ANGLE).
-    private async linkAsync(fs: string): Promise<Prog> {
-        const gl = this.gl
-        const ext = gl.getExtension('KHR_parallel_shader_compile')
-        const prog = gl.createProgram()
-        const v = gl.createShader(gl.VERTEX_SHADER), f = gl.createShader(gl.FRAGMENT_SHADER)
-        gl.shaderSource(v, VS); gl.compileShader(v)
-        gl.shaderSource(f, fs); gl.compileShader(f)
-        gl.attachShader(prog, v); gl.attachShader(prog, f)
-        gl.bindAttribLocation(prog, 0, 'a')
-        gl.linkProgram(prog)
-        if (ext) {
-            while (!gl.getProgramParameter(prog, ext.COMPLETION_STATUS_KHR)) {
-                await new Promise(r => setTimeout(r, 50))
-                if (this.destroyed) throw new Error('destroyed')
-            }
-        }
-        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-            const log = gl.getShaderInfoLog(f) || gl.getProgramInfoLog(prog)
-            gl.deleteProgram(prog); gl.deleteShader(v); gl.deleteShader(f)
-            throw new Error('shader compile failed: ' + log)
-        }
-        gl.deleteShader(v); gl.deleteShader(f)
-        return { prog, loc: this.uniforms(prog) }
-    }
-
-    private uniforms(prog: WebGLProgram) {
-        const gl = this.gl
-        const loc: Record<string, WebGLUniformLocation | null> = {}
-        const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS)
-        for (let i = 0; i < n; i++) {
-            const name = gl.getActiveUniform(prog, i).name
-            loc[name] = gl.getUniformLocation(prog, name)
-        }
-        return loc
     }
 
     private link(fs: string): Prog {
@@ -314,40 +357,24 @@ export class Upscaler {
         gl.linkProgram(prog)
         gl.deleteShader(v); gl.deleteShader(f)
         if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('link failed: ' + gl.getProgramInfoLog(prog))
-        return { prog, loc: this.uniforms(prog) }
+        const loc: Record<string, WebGLUniformLocation | null> = {}
+        const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS)
+        for (let i = 0; i < n; i++) {
+            const name = gl.getActiveUniform(prog, i).name
+            loc[name] = gl.getUniformLocation(prog, name)
+        }
+        return { prog, loc }
     }
 
-    // Returns false if superseded by a newer apply() while compiling.
-    private async buildPasses(src: string, token: number): Promise<boolean> {
-        const parsed = parseMpvShader(src).filter(p => p.hook === 'LUMA')
-        if (!parsed.length) throw new Error('no LUMA hook passes in shader')
-        const layouts: Record<string, TexLayout> = {}
-        const compiled: CompiledPass[] = []
-        for (const p of parsed) {
-            const c = compilePass(p, layouts)
-            if (c.outLayout.sx * c.outLayout.sy > this.gl.getParameter(this.gl.MAX_DRAW_BUFFERS)) {
-                throw new Error('shader needs more render targets than this GPU allows')
-            }
-            layouts[p.save || p.hook] = c.outLayout
-            compiled.push(c)
-        }
-        const t0 = performance.now()
-        const progs = await Promise.all(compiled.map(c => this.linkAsync(c.fs)))
-        if (token !== this.loadToken) {
-            progs.forEach(p => this.gl.deleteProgram(p.prog))
-            return false
-        }
-        this.passes = compiled
-        this.passProgs = progs
-        this.targets = compiled.map(() => null)
-        console.log(`[upscaler] loaded ${this.settings.shader}: ${parsed.length} passes, compiled in ${Math.round(performance.now() - t0)}ms`)
-        return true
-    }
-
-    private freePasses() {
-        this.passProgs.forEach(p => this.gl.deleteProgram(p.prog))
-        this.targets.forEach(t => this.freeTarget(t))
-        this.passes = []; this.passProgs = []; this.targets = []
+    // Draws `prog` (already in use, uniforms set) reading `tex` into `out`.
+    private pass(prog: Prog, tex: WebGLTexture, out: Target) {
+        const gl = this.gl
+        gl.bindFramebuffer(gl.FRAMEBUFFER, out.fbo)
+        gl.viewport(0, 0, out.w, out.h)
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, tex)
+        gl.uniform1i(prog.loc.src, 0)
+        this.draw()
     }
 
     private draw() {
@@ -367,9 +394,9 @@ export class Upscaler {
         return [Math.floor((cw - w) / 2), Math.floor((ch - h) / 2), w, h]
     }
 
-    // Called by the frame pacer. Returns false when the shader is off so the pacer draws the frame itself.
+    // Called by the frame pacer. Returns false when FSR is off so the pacer draws the frame itself.
     renderFrame(frame: VideoFrame): boolean {
-        if (this.destroyed || this.settings.shader === 'off' || this.status.error !== null || this.gl.isContextLost()) {
+        if (this.destroyed || !this.settings.enabled || this.status.error !== null || this.gl.isContextLost()) {
             if (this.canvas.style.display !== 'none') this.render() // hides the canvas
             return false
         }
@@ -382,13 +409,25 @@ export class Upscaler {
         const gl = this.gl, v = this.video
         const vw = frame ? frame.displayWidth : v instanceof HTMLVideoElement ? v.videoWidth : v.naturalWidth
         const vh = frame ? frame.displayHeight : v instanceof HTMLVideoElement ? v.videoHeight : v.naturalHeight
-        const off = this.settings.shader === 'off' || this.status.error !== null
-        if (off || !vw || !vh || gl.isContextLost()) {
+        if (!this.settings.enabled || this.status.error !== null || !vw || !vh || gl.isContextLost()) {
             this.canvas.style.display = 'none'
             this.status.active = false
             this.emit()
             return
         }
+        try {
+            this.drawFrame(frame, vw, vh)
+        } catch (e) {
+            console.error('[upscaler] render failed', e)
+            this.status.error = String(e && e.message || e)
+            this.canvas.style.display = 'none'
+            this.status.active = false
+            this.emit(true)
+        }
+    }
+
+    private drawFrame(frame: VideoFrame | undefined, vw: number, vh: number) {
+        const gl = this.gl, v = this.video
         const dpr = window.devicePixelRatio || 1
         const [cw, ch] = this.outputOverride || [Math.max(1, Math.round(v.clientWidth * dpr)), Math.max(1, Math.round(v.clientHeight * dpr))]
         if (this.canvas.width !== cw || this.canvas.height !== ch) {
@@ -402,87 +441,45 @@ export class Upscaler {
             gl.beginQuery(this.timerExt.TIME_ELAPSED_EXT, q)
         }
 
-        // upload frame
         gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, (frame || v) as TexImageSource)
 
-        // luma plane
-        if (!this.lumaTarget || this.lumaTarget.w !== vw || this.lumaTarget.h !== vh) {
-            this.freeTarget(this.lumaTarget)
-            this.lumaTarget = this.makeTarget(vw, vh, 1, gl.LINEAR)
-        }
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.lumaTarget.fbo)
-        gl.viewport(0, 0, vw, vh)
-        gl.useProgram(this.lumaProg.prog)
-        gl.activeTexture(gl.TEXTURE0)
-        gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
-        gl.uniform1i(this.lumaProg.loc.src, 0)
-        this.draw()
-
-        // shader passes
-        const texMap: Record<string, Target> = { LUMA: this.lumaTarget }
-        const sizes: Record<string, [number, number]> = { LUMA: [vw, vh], HOOKED: [vw, vh], NATIVE_CROPPED: [vw, vh], OUTPUT: [rect[2], rect[3]] }
-        let ran = false
-        for (let i = 0; i < this.passes.length; i++) {
-            const c = this.passes[i], p = c.pass, prog = this.passProgs[i]
-            if (this.settings.mode === 'auto' && p.when && !evalRpn(p.when, sizes)) continue
-            const hs = sizes[p.hook]
-            sizes.HOOKED = hs
-            const dw = Math.round(p.width ? evalRpn(p.width, sizes) : hs[0])
-            const dh = Math.round(p.height ? evalRpn(p.height, sizes) : hs[1])
-            const { sx, sy } = c.outLayout
-            const rw = Math.ceil(dw / sx), rh = Math.ceil(dh / sy)
-            let t = this.targets[i]
-            if (!t || t.w !== rw || t.h !== rh) {
-                this.freeTarget(t)
-                t = this.targets[i] = this.makeTarget(rw, rh, sx * sy, gl.LINEAR)
-            }
-            gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo)
-            gl.viewport(0, 0, rw, rh)
-            gl.useProgram(prog.prog)
-            gl.uniform2f(prog.loc.OUT_size, rw, rh)
-            c.samplers.forEach(([uname, tex, k], unit) => {
-                const src = texMap[tex]
-                gl.activeTexture(gl.TEXTURE0 + unit)
-                gl.bindTexture(gl.TEXTURE_2D, src ? src.texs[k] : null)
-                if (prog.loc[uname]) gl.uniform1i(prog.loc[uname], unit)
-            })
-            for (const tex of c.sizeTex) {
-                const s = sizes[tex]
-                if (!s) continue
-                if (prog.loc[tex + '_size']) gl.uniform2f(prog.loc[tex + '_size'], s[0], s[1])
-                if (prog.loc[tex + '_pt']) gl.uniform2f(prog.loc[tex + '_pt'], 1 / s[0], 1 / s[1])
-            }
-            this.draw()
-            const name = p.save || p.hook
-            texMap[name] = t
-            sizes[name] = [dw, dh]
-            ran = true
-        }
-        for (let u = 0; u < 8; u++) {
-            gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, null)
+        // EASU only when the picture is shown larger than it is encoded
+        const upscaling = rect[2] > vw || rect[3] > vh
+        let sharpenIn = this.srcTex, sw = vw, sh = vh
+        if (upscaling) {
+            sw = rect[2]; sh = rect[3]
+            this.easuTarget = this.target(this.easuTarget, sw, sh)
+            gl.useProgram(this.easuProg.prog)
+            gl.uniform4f(this.easuProg.loc.con0, vw / sw, vh / sh, 0.5 * vw / sw - 0.5, 0.5 * vh / sh - 0.5)
+            this.pass(this.easuProg, this.srcTex, this.easuTarget)
+            sharpenIn = this.easuTarget.tex
+        } else if (this.easuTarget) {
+            this.freeTarget(this.easuTarget)
+            this.easuTarget = null
         }
 
-        // compose to screen
-        const lumaOut = texMap.LUMA
+        this.rcasTarget = this.target(this.rcasTarget, sw, sh)
+        const s = Math.max(0, Math.min(1, this.settings.sharpness ?? DEFAULT_SETTINGS.sharpness))
+        gl.useProgram(this.rcasProg.prog)
+        gl.uniform1f(this.rcasProg.loc.sharp, s)
+        gl.uniform1i(this.rcasProg.loc.denoise, this.settings.denoise ? 1 : 0)
+        this.pass(this.rcasProg, sharpenIn, this.rcasTarget)
+
         gl.bindFramebuffer(gl.FRAMEBUFFER, null)
         gl.viewport(0, 0, cw, ch)
-        const cp = this.composeProg
-        gl.useProgram(cp.prog)
-        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
-        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, lumaOut.texs[0])
-        gl.uniform1i(cp.loc.src, 0)
-        gl.uniform1i(cp.loc.luma, 1)
-        gl.uniform2f(cp.loc.lumaSize, lumaOut.w, lumaOut.h)
-        gl.uniform4f(cp.loc.rect, rect[0], ch - rect[1] - rect[3], rect[2], rect[3])
-        gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.lumaTarget.texs[0])
-        gl.uniform1i(cp.loc.lumaBase, 2)
-        gl.uniform2f(cp.loc.lumaBaseSize, vw, vh)
-        gl.uniform1f(cp.loc.strength, ran ? Math.max(0, Math.min(2, this.settings.strength ?? 1)) : 1)
-        gl.uniform1i(cp.loc.useLuma, ran ? 1 : 0)
-        gl.uniform1i(cp.loc.catmull, this.settings.scaler === 'catmull' ? 1 : 0)
+        const pp = this.presentProg
+        gl.useProgram(pp.prog)
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.rcasTarget.tex)
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
+        gl.uniform1i(pp.loc.img, 0)
+        gl.uniform1i(pp.loc.src, 1)
+        gl.uniform4f(pp.loc.rect, rect[0], ch - rect[1] - rect[3], rect[2], rect[3])
+        gl.uniform1f(pp.loc.split, this.settings.compare ? rect[0] + Math.floor(rect[2] / 2) : -1)
         this.draw()
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, null)
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, null)
 
         if (q) {
             gl.endQuery(this.timerExt.TIME_ELAPSED_EXT)
@@ -497,7 +494,8 @@ export class Upscaler {
             this.status.fps = Math.round(this.frames * 1000 / (now - this.fpsT0))
             this.frames = 0; this.fpsT0 = now
         }
-        this.status.active = ran
+        this.status.active = true
+        this.status.upscaling = upscaling
         this.status.inSize = [vw, vh]
         this.status.outSize = [rect[2], rect[3]]
         this.emit()
