@@ -44,6 +44,9 @@ export const defaultSettings = {
     video_vaapi: false, // Linux: VA-API hardware video decoding (Chromium decodes in software there by default). Needs a restart.
     audio_enabled: true,
 
+    // Linux: run as a native Wayland client with color management so HDR can reach the display (needs restart)
+    video_hdr_wayland: false,
+
     // WebUI
     webui_autostart: false,
     webui_port: 9003,

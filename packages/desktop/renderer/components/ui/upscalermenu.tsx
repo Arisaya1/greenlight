@@ -1,47 +1,10 @@
 import React from 'react'
-import { Upscaler, UpscalerSettings, UpscalerStatus, DEFAULT_SETTINGS, loadSettings, saveSettings } from '../../lib/upscaler/upscaler'
+import { DEFAULT_SETTINGS } from '../../lib/upscaler/upscaler'
+import { VideoPipeline } from './usevideopipeline'
 
-// Attaches the FSR upscaler to the stream <video> and renders its settings panel.
-export default function UpscalerMenu({ open, onClose }: { open: boolean; onClose: () => void }) {
-    const [settings, setSettings] = React.useState<UpscalerSettings>(loadSettings)
-    const [status, setStatus] = React.useState<UpscalerStatus | null>(null)
-    const upscaler = React.useRef<Upscaler | null>(null)
-    const settingsRef = React.useRef(settings)
-    settingsRef.current = settings
-
-    React.useEffect(() => {
-        let video: HTMLVideoElement | null = null
-        const attach = () => {
-            const v = document.querySelector('#streamComponent video') as HTMLVideoElement | null
-            if (v === video) return
-            upscaler.current?.destroy()
-            upscaler.current = null
-            video = v
-            if (!v) return
-            try {
-                const u = new Upscaler(v, settingsRef.current)
-                u.onStatus = setStatus
-                upscaler.current = u
-            } catch (e) {
-                console.error('[upscaler] init failed', e)
-                setStatus({ active: false, upscaling: false, error: String(e && e.message || e), inSize: [0, 0], outSize: [0, 0], fps: 0, gpuMs: null })
-            }
-        }
-        attach()
-        const iv = setInterval(attach, 1000)
-        return () => {
-            clearInterval(iv)
-            upscaler.current?.destroy()
-            upscaler.current = null
-        }
-    }, [])
-
-    const update = (patch: Partial<UpscalerSettings>) => {
-        const next = { ...settings, ...patch }
-        setSettings(next)
-        saveSettings(next)
-        upscaler.current?.apply(next)
-    }
+// Settings panel for the FSR upscaler. The pipeline itself lives in useVideoPipeline.
+export default function UpscalerMenu({ open, onClose, pipeline }: { open: boolean; onClose: () => void; pipeline: VideoPipeline }) {
+    const { upscale: settings, status, updateUpscale: update } = pipeline
 
     const statusText = (() => {
         if (!settings.enabled) return 'Off'

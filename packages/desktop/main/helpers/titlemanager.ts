@@ -26,7 +26,10 @@ interface FilterArgs {
 export default class TitleManager {
 
     _application:Application
-    _store = new Store()
+    // The catalog cache is ~30 MB. Keep it out of the main config.json: electron-store
+    // re-reads and parses its whole file on every get(), and the main store is read
+    // several times a second (auth state polling), which starved the main process.
+    _store = new Store({ name: 'catalog-cache' })
     _http:HTTP
 
     _xCloudTitles = {}
@@ -39,6 +42,17 @@ export default class TitleManager {
     constructor(application){
         this._application = application
         this._http = new HTTP(this._application)
+
+        // Older versions kept the cache in the main store; drop it from there.
+        try {
+            const mainStore = new Store() as any
+            if(mainStore.has('xcloud_catalog_cache')){
+                mainStore.delete('xcloud_catalog_cache')
+                this._application.log('TitleManager', 'Moved xcloud_catalog_cache out of the main config')
+            }
+        } catch(error){
+            this._application.log('TitleManager', 'Could not clean up the old catalog cache:', error)
+        }
     }
 
     setCloudTitles(titles){
@@ -86,7 +100,7 @@ export default class TitleManager {
                         return { ...current, ...result.Products }
                     }, {})
 
-                    console.log('Retrieved information from store:', allProducts)
+                    console.log('Retrieved information from store:', Object.keys(allProducts).length, 'products')
                     this.populateTitleInfo(allProducts)
                     this._store.set('xcloud_catalog_cache', allProducts)
                     resolve(true)

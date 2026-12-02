@@ -8,8 +8,12 @@
 //   - RCAS (contrast-adaptive sharpening) always runs, at the output size when upscaling
 //     and at the stream's own size otherwise.
 // Both are ported from ffx_fsr1.h (MIT, Copyright (c) 2021 Advanced Micro Devices, Inc.).
+//
+// The present pass also runs the HDR stage (native or pseudo, see ../hdr/hdr.ts).
+// FSR and HDR are independent: either can run on its own.
 import { upscalerProbe } from '../framepacing'
 import { pacerBridge } from '../framepacer'
+import { HdrSettings, DEFAULT_HDR, HDR_GLSL, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, wantsFloatOutput, resolveOutput, displayIsHdr, clampHdr } from '../hdr/hdr'
 
 export interface UpscalerSettings {
     enabled: boolean
@@ -43,7 +47,12 @@ export interface UpscalerStatus {
     outSize: [number, number]
     fps: number
     gpuMs: number | null
+    hdrOut: number // OUT_* from hdr.ts: what the last frame was drawn as
+    hdrReason: string
+    displayHdr: boolean
 }
+
+export const EMPTY_STATUS: UpscalerStatus = { active: false, upscaling: false, error: null, inSize: [0, 0], outSize: [0, 0], fps: 0, gpuMs: null, hdrOut: OUT_OFF, hdrReason: 'Off', displayHdr: false }
 
 const VS = `#version 300 es
 in vec2 a; void main() { gl_Position = vec4(a, 0.0, 1.0); }`
@@ -196,25 +205,44 @@ void main() {
     o = vec4(clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0), 1.0);
 }`
 
+// Luma of the source frame, for the HDR local-contrast blur.
+const LUMA_FS = `#version 300 es
+precision highp float;
+uniform sampler2D src;
+out vec4 o;
+void main() {
+    vec3 c = texelFetch(src, ivec2(gl_FragCoord.xy), 0).rgb;
+    o = vec4(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0, 0.0, 1.0);
+}`
+
 // Present: place the FSR image in the letterbox rect (flipping to screen order), with an
-// optional split against the plain bilinear video for comparison.
+// optional split against the plain bilinear video for comparison, then the HDR stage.
+// With FSR off, img is the source frame itself.
 const PRESENT_FS = `#version 300 es
 precision highp float;
 uniform sampler2D img; // FSR output
 uniform sampler2D src; // original frame
 uniform vec4 rect; // x, y (bottom origin), w, h in canvas pixels
 uniform float split; // canvas x where FSR starts, or < 0 for no split
+uniform int hdrShowPattern;
+uniform vec2 canvasSize;
 out vec4 o;
+${HDR_GLSL}
 void main() {
+    if (hdrShowPattern == 1 && hdrOut != 0) {
+        o = vec4(hdrPattern(vec2(gl_FragCoord.x / canvasSize.x, 1.0 - gl_FragCoord.y / canvasSize.y)), 1.0);
+        return;
+    }
     vec2 uv = (gl_FragCoord.xy - rect.xy) / rect.zw;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
     uv.y = 1.0 - uv.y;
-    if (split >= 0.0) {
-        float dx = gl_FragCoord.x - split;
-        if (abs(dx) < 1.0) { o = vec4(1.0, 1.0, 1.0, 1.0); return; }
-        if (dx < 0.0) { o = vec4(texture(src, uv).rgb, 1.0); return; }
-    }
-    o = vec4(texture(img, uv).rgb, 1.0);
+    vec3 rgb;
+    if (split >= 0.0 && abs(gl_FragCoord.x - split) < 1.0) { o = vec4(1.0, 1.0, 1.0, 1.0); return; }
+    if (split >= 0.0 && gl_FragCoord.x < split) rgb = texture(src, uv).rgb;
+    else rgb = texture(img, uv).rgb;
+    rgb = clamp(rgb, 0.0, 1.0);
+    if (hdrOut != 0) rgb = hdrProcess(rgb, uv);
+    o = vec4(rgb, 1.0);
 }`
 
 interface Target { fbo: WebGLFramebuffer; tex: WebGLTexture; w: number; h: number }
@@ -225,11 +253,19 @@ export class Upscaler {
     private canvas: HTMLCanvasElement
     private video: HTMLVideoElement | HTMLImageElement
     private settings: UpscalerSettings
+    private hdr: HdrSettings
+    private floatCtx: boolean // context created with alpha, so it can hold an RGBA16F drawing buffer
+    private bufMode = '' // drawing buffer config last applied: size + format
+    private floatRefused = false // driver wouldn't give us an RGBA16F drawing buffer
+    private blur: { tex: WebGLTexture; fbo: WebGLFramebuffer; w: number; h: number; levels: number } | null = null
+    private mql: MediaQueryList | null = null
+    private onDisplayChange = () => { if (!pacerBridge.pacer) this.render() }
     private vbo: WebGLBuffer
     private srcTex: WebGLTexture
     private easuProg: Prog
     private rcasProg: Prog
     private presentProg: Prog
+    private lumaProg: Prog
     private easuTarget: Target | null = null
     private rcasTarget: Target | null = null
     private rvfc = 0
@@ -239,13 +275,15 @@ export class Upscaler {
     private queries: WebGLQuery[] = []
     private frames = 0
     private fpsT0 = performance.now()
-    status: UpscalerStatus = { active: false, upscaling: false, error: null, inSize: [0, 0], outSize: [0, 0], fps: 0, gpuMs: null }
+    status: UpscalerStatus = { ...EMPTY_STATUS }
     onStatus: ((s: UpscalerStatus) => void) | null = null
     outputOverride: [number, number] | null = null // tests: fixed canvas size
 
-    constructor(video: HTMLVideoElement | HTMLImageElement, settings: UpscalerSettings) {
+    constructor(video: HTMLVideoElement | HTMLImageElement, settings: UpscalerSettings, hdr: HdrSettings = DEFAULT_HDR) {
         this.video = video
         this.settings = { ...settings }
+        this.hdr = clampHdr(hdr)
+        this.floatCtx = wantsFloatOutput(this.hdr)
         const canvas = document.createElement('canvas')
         canvas.id = 'component_streamcomponent_upscaler'
         Object.assign(canvas.style, {
@@ -255,8 +293,14 @@ export class Upscaler {
         video.parentElement.style.position = video.parentElement.style.position || 'fixed'
         video.parentElement.appendChild(canvas)
         this.canvas = canvas
-        const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, desynchronized: true, powerPreference: 'high-performance' })
+        // An RGBA16F drawing buffer (native HDR) needs alpha:true; we always write alpha = 1.
+        const gl = canvas.getContext('webgl2', this.floatCtx
+            ? { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, powerPreference: 'high-performance' }
+            : { alpha: false, antialias: false, depth: false, desynchronized: true, powerPreference: 'high-performance' })
         if (!gl) throw new Error('WebGL2 not available')
+        // Enabling the extension is what lets the drawing buffer be RGBA16F for native HDR.
+        // FSR itself only needs RGBA8, so missing support just means pseudo-HDR.
+        if (this.floatCtx) gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')
         this.gl = gl
         this.timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2')
         this.vbo = gl.createBuffer()
@@ -266,11 +310,16 @@ export class Upscaler {
         this.easuProg = this.link(EASU_FS)
         this.rcasProg = this.link(RCAS_FS)
         this.presentProg = this.link(PRESENT_FS)
+        this.lumaProg = this.link(LUMA_FS)
         // while the frame pacer runs it hands us each frame at its scheduled time
         // (renderFrame), so the video-driven paths stand down
         this.ro = new ResizeObserver(() => { if (!pacerBridge.pacer) this.render() })
         this.ro.observe(video)
         pacerBridge.upscaler = this
+        try {
+            this.mql = matchMedia('(dynamic-range: high)')
+            this.mql.addEventListener('change', this.onDisplayChange)
+        } catch { this.mql = null }
         if (video instanceof HTMLVideoElement) {
             const loop = () => {
                 if (this.destroyed) return
@@ -290,6 +339,18 @@ export class Upscaler {
         this.emit(true)
     }
 
+    applyHdr(hdr: HdrSettings) {
+        this.hdr = clampHdr(hdr)
+        this.render()
+        this.emit(true)
+    }
+
+    // True when the new HDR settings need a differently configured WebGL context
+    // (the owner then recreates the pipeline).
+    needsRecreate(hdr: HdrSettings): boolean {
+        return wantsFloatOutput(clampHdr(hdr)) !== this.floatCtx
+    }
+
     destroy() {
         this.destroyed = true
         upscalerProbe.active = false
@@ -297,8 +358,10 @@ export class Upscaler {
         if (pacerBridge.upscaler === this) pacerBridge.upscaler = null
         if (this.video instanceof HTMLVideoElement) this.video.cancelVideoFrameCallback(this.rvfc)
         this.ro.disconnect()
+        this.mql?.removeEventListener('change', this.onDisplayChange)
         this.freeTarget(this.easuTarget)
         this.freeTarget(this.rcasTarget)
+        this.freeBlur()
         const lose = this.gl.getExtension('WEBGL_lose_context')
         if (lose) lose.loseContext()
         this.canvas.remove()
@@ -394,45 +457,136 @@ export class Upscaler {
         return [Math.floor((cw - w) / 2), Math.floor((ch - h) / 2), w, h]
     }
 
-    // Called by the frame pacer. Returns false when FSR is off so the pacer draws the frame itself.
+    // Which HDR output is in effect right now; also refreshes the HDR status fields.
+    private resolveHdr(): number {
+        const displayHdr = displayIsHdr()
+        const res = resolveOutput(this.hdr, this.floatCtx && !this.floatRefused, displayHdr)
+        this.status.displayHdr = displayHdr
+        this.status.hdrReason = this.floatRefused && res.out === OUT_PSEUDO && this.hdr.mode !== 'pseudo'
+            ? 'GPU refused the HDR buffer, using pseudo-HDR' : res.reason
+        return res.out
+    }
+
+    // True when FSR or HDR has something to draw.
+    private wantsDraw(): boolean {
+        if (this.destroyed || this.status.error !== null || this.gl.isContextLost()) return false
+        return this.settings.enabled || this.hdr.mode !== 'off'
+    }
+
+    // Called by the frame pacer. Returns false when FSR and HDR are both off so the pacer
+    // draws the frame itself.
     renderFrame(frame: VideoFrame): boolean {
-        if (this.destroyed || !this.settings.enabled || this.status.error !== null || this.gl.isContextLost()) {
+        if (!this.wantsDraw()) {
             if (this.canvas.style.display !== 'none') this.render() // hides the canvas
             return false
         }
         this.render(frame)
-        return true
+        return this.canvas.style.display !== 'none'
+    }
+
+    private hide() {
+        this.canvas.style.display = 'none'
+        this.status.active = false
+        this.status.hdrOut = OUT_OFF
+        this.emit()
     }
 
     render(frame?: VideoFrame) {
         if (this.destroyed) return
-        const gl = this.gl, v = this.video
+        const v = this.video
         const vw = frame ? frame.displayWidth : v instanceof HTMLVideoElement ? v.videoWidth : v.naturalWidth
         const vh = frame ? frame.displayHeight : v instanceof HTMLVideoElement ? v.videoHeight : v.naturalHeight
-        if (!this.settings.enabled || this.status.error !== null || !vw || !vh || gl.isContextLost()) {
-            this.canvas.style.display = 'none'
-            this.status.active = false
-            this.emit()
+        const out = this.resolveHdr()
+        if (!this.wantsDraw() || (!this.settings.enabled && out === OUT_OFF) || !vw || !vh) {
+            this.hide()
             return
         }
         try {
-            this.drawFrame(frame, vw, vh)
+            this.drawFrame(frame, vw, vh, out)
         } catch (e) {
             console.error('[upscaler] render failed', e)
             this.status.error = String(e && e.message || e)
             this.canvas.style.display = 'none'
             this.status.active = false
+            this.status.hdrOut = OUT_OFF
             this.emit(true)
         }
     }
 
-    private drawFrame(frame: VideoFrame | undefined, vw: number, vh: number) {
-        const gl = this.gl, v = this.video
-        const dpr = window.devicePixelRatio || 1
-        const [cw, ch] = this.outputOverride || [Math.max(1, Math.round(v.clientWidth * dpr)), Math.max(1, Math.round(v.clientHeight * dpr))]
+    private freeBlur() {
+        if (!this.blur) return
+        this.gl.deleteTexture(this.blur.tex)
+        this.gl.deleteFramebuffer(this.blur.fbo)
+        this.blur = null
+    }
+
+    // Luma at video size with a full mip chain; the HDR local-contrast step samples a
+    // high mip of it as the "surroundings" of each pixel.
+    private renderBlur(vw: number, vh: number) {
+        const gl = this.gl
+        if (!this.blur || this.blur.w !== vw || this.blur.h !== vh) {
+            this.freeBlur()
+            const levels = Math.floor(Math.log2(Math.max(vw, vh))) + 1
+            const tex = gl.createTexture()
+            gl.bindTexture(gl.TEXTURE_2D, tex)
+            gl.texStorage2D(gl.TEXTURE_2D, levels, gl.RGBA8, vw, vh)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+            const fbo = gl.createFramebuffer()
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+            this.blur = { tex, fbo, w: vw, h: vh, levels }
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.blur.fbo)
+        gl.viewport(0, 0, vw, vh)
+        gl.useProgram(this.lumaProg.prog)
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
+        gl.uniform1i(this.lumaProg.loc.src, 0)
+        this.draw()
+        gl.bindTexture(gl.TEXTURE_2D, this.blur.tex)
+        gl.generateMipmap(gl.TEXTURE_2D)
+    }
+
+    // Size the drawing buffer and switch it between SDR RGBA8 and HDR RGBA16F.
+    // Returns the output actually in effect (float may be refused by the driver).
+    private configureOutput(cw: number, ch: number, out: number): number {
+        const gl = this.gl as any
+        const float = out === OUT_SCRGB || out === OUT_PQ
+        const key = `${cw}x${ch}:${float ? (out === OUT_PQ ? 'pq' : 'scrgb') : 'sdr'}`
+        if (key === this.bufMode) return out
         if (this.canvas.width !== cw || this.canvas.height !== ch) {
             this.canvas.width = cw; this.canvas.height = ch
         }
+        if (this.floatCtx && typeof gl.drawingBufferStorage === 'function') {
+            try {
+                gl.drawingBufferColorSpace = out === OUT_PQ ? 'rec2100-pq' : 'srgb'
+                gl.drawingBufferStorage(float ? gl.RGBA16F : gl.RGBA8, cw, ch)
+                const c = this.canvas as any
+                if (typeof c.configureHighDynamicRange === 'function') c.configureHighDynamicRange({ mode: float ? 'extended' : 'default' })
+            } catch (e) {
+                console.warn('[hdr] could not configure the drawing buffer', e)
+            }
+            if (float && (gl.drawingBufferFormat !== gl.RGBA16F || (out === OUT_PQ && gl.drawingBufferColorSpace !== 'rec2100-pq'))) {
+                console.warn('[hdr] float HDR drawing buffer refused, falling back to pseudo-HDR')
+                this.bufMode = ''
+                this.floatRefused = true
+                this.status.hdrReason = 'GPU refused the HDR buffer, using pseudo-HDR'
+                return this.configureOutput(cw, ch, OUT_PSEUDO)
+            }
+        }
+        this.bufMode = key
+        return out
+    }
+
+    private drawFrame(frame: VideoFrame | undefined, vw: number, vh: number, wantOut: number) {
+        const gl = this.gl, v = this.video
+        const dpr = window.devicePixelRatio || 1
+        const [cw, ch] = this.outputOverride || [Math.max(1, Math.round(v.clientWidth * dpr)), Math.max(1, Math.round(v.clientHeight * dpr))]
+        const out = this.configureOutput(cw, ch, wantOut)
+        const fsr = this.settings.enabled
         const rect = this.contentRect(cw, ch, vw, vh)
 
         let q: WebGLQuery | null = null
@@ -446,7 +600,7 @@ export class Upscaler {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, (frame || v) as TexImageSource)
 
         // EASU only when the picture is shown larger than it is encoded
-        const upscaling = rect[2] > vw || rect[3] > vh
+        const upscaling = fsr && (rect[2] > vw || rect[3] > vh)
         let sharpenIn = this.srcTex, sw = vw, sh = vh
         if (upscaling) {
             sw = rect[2]; sh = rect[3]
@@ -460,26 +614,61 @@ export class Upscaler {
             this.easuTarget = null
         }
 
-        this.rcasTarget = this.target(this.rcasTarget, sw, sh)
-        const s = Math.max(0, Math.min(1, this.settings.sharpness ?? DEFAULT_SETTINGS.sharpness))
-        gl.useProgram(this.rcasProg.prog)
-        gl.uniform1f(this.rcasProg.loc.sharp, s)
-        gl.uniform1i(this.rcasProg.loc.denoise, this.settings.denoise ? 1 : 0)
-        this.pass(this.rcasProg, sharpenIn, this.rcasTarget)
+        let presentIn = this.srcTex
+        if (fsr) {
+            this.rcasTarget = this.target(this.rcasTarget, sw, sh)
+            const s = Math.max(0, Math.min(1, this.settings.sharpness ?? DEFAULT_SETTINGS.sharpness))
+            gl.useProgram(this.rcasProg.prog)
+            gl.uniform1f(this.rcasProg.loc.sharp, s)
+            gl.uniform1i(this.rcasProg.loc.denoise, this.settings.denoise ? 1 : 0)
+            this.pass(this.rcasProg, sharpenIn, this.rcasTarget)
+            presentIn = this.rcasTarget.tex
+        } else if (this.rcasTarget) {
+            this.freeTarget(this.rcasTarget)
+            this.rcasTarget = null
+        }
+
+        const h = this.hdr
+        const local = out !== OUT_OFF && h.localContrast > 0
+        if (local) this.renderBlur(vw, vh)
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, null)
         gl.viewport(0, 0, cw, ch)
         const pp = this.presentProg
         gl.useProgram(pp.prog)
-        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.rcasTarget.tex)
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, presentIn)
         gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
         gl.uniform1i(pp.loc.img, 0)
         gl.uniform1i(pp.loc.src, 1)
         gl.uniform4f(pp.loc.rect, rect[0], ch - rect[1] - rect[3], rect[2], rect[3])
-        gl.uniform1f(pp.loc.split, this.settings.compare ? rect[0] + Math.floor(rect[2] / 2) : -1)
+        gl.uniform1f(pp.loc.split, fsr && this.settings.compare ? rect[0] + Math.floor(rect[2] / 2) : -1)
+
+        // HDR stage
+        gl.uniform1i(pp.loc.hdrOut, out)
+        gl.uniform1f(pp.loc.hdrPeak, out === OUT_PSEUDO ? h.boost : h.peak)
+        gl.uniform1f(pp.loc.hdrKnee, h.knee)
+        gl.uniform1f(pp.loc.hdrBlack, h.blackCrush)
+        gl.uniform1f(pp.loc.hdrLocal, local ? h.localContrast : 0)
+        gl.uniform1f(pp.loc.hdrVib, h.vibrance)
+        gl.uniform1f(pp.loc.hdrReserve, out === OUT_PSEUDO ? h.reserve : 1)
+        gl.uniform1f(pp.loc.hdrPaper, h.paperWhite)
+        gl.uniform1f(pp.loc.hdrOsWhite, h.osSdrWhite)
+        gl.uniform1f(pp.loc.hdrDispPeak, h.displayPeak)
+        gl.uniform1i(pp.loc.hdrShowPattern, h.testPattern ? 1 : 0)
+        gl.uniform2f(pp.loc.canvasSize, cw, ch)
+        gl.uniform1i(pp.loc.hdrGamma22, h.gamma22 ? 1 : 0)
+        gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, local ? this.blur.tex : null)
+        gl.uniform1i(pp.loc.hdrBlur, 2)
+        if (local) {
+            const lod = Math.min(this.blur.levels - 1, Math.max(0, Math.log2(vh / 48)))
+            const l = Math.floor(lod)
+            gl.uniform1f(pp.loc.hdrBlurLod, lod)
+            gl.uniform2f(pp.loc.hdrBlurTexel, 1 / Math.max(1, vw >> l), 1 / Math.max(1, vh >> l))
+        }
         this.draw()
-        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, null)
-        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, null)
+        for (let u = 2; u >= 0; u--) {
+            gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, null)
+        }
 
         if (q) {
             gl.endQuery(this.timerExt.TIME_ELAPSED_EXT)
@@ -494,7 +683,8 @@ export class Upscaler {
             this.status.fps = Math.round(this.frames * 1000 / (now - this.fpsT0))
             this.frames = 0; this.fpsT0 = now
         }
-        this.status.active = true
+        this.status.active = fsr
+        this.status.hdrOut = out
         this.status.upscaling = upscaling
         this.status.inSize = [vw, vh]
         this.status.outSize = [rect[2], rect[3]]
@@ -519,7 +709,7 @@ export class Upscaler {
     private lastEmit = 0
     private emit(force = false) {
         const now = performance.now()
-        upscalerProbe.active = this.status.active
+        upscalerProbe.active = this.canvas.style.display !== 'none'
         upscalerProbe.gpuMs = this.status.gpuMs
         if (this.onStatus && (force || now - this.lastEmit > 500)) {
             this.lastEmit = now

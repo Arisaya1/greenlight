@@ -76,7 +76,8 @@ export default (windowName: string, options: BrowserWindowConstructorOptions): B
             // contextIsolation: false,
             nodeIntegration: false,
             contextIsolation: true,
-            enableBlinkFeatures: '',
+            // CanvasHDR: lets the stream canvas output extended-range (HDR) pixels
+            enableBlinkFeatures: 'CanvasHDR',
             sandbox: false,
             preload: path.join(__dirname, 'preload.js'),
             ...options.webPreferences,

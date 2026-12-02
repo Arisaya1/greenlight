@@ -20,6 +20,7 @@ _DISCLAIMER: Greenlight is not affiliated with Microsoft, Xbox or Moonlight. All
 - Supports rumble on xCloud
 - Keyboard controls
 - Build-in online friends list
+- HDR output: real HDR on HDR displays (Windows, KDE Plasma on Wayland) and a pseudo-HDR mode for SDR screens and OLEDs like the Steam Deck. See [docs/features/hdr.md](docs/features/hdr.md)
 
 <img src="images/main.png" width="400" /> <img src="images/stream.png" width="400" />
 

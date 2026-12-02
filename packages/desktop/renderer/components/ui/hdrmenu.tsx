@@ -1,0 +1,215 @@
+import React from 'react'
+import { HdrSettings, HDR_PRESETS, DEFAULT_HDR, PATTERN, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, canvasHdrSupported } from '../../lib/hdr/hdr'
+import { VideoPipeline } from './usevideopipeline'
+import { useSettings } from '../../context/userContext'
+
+const MODES: { id: HdrSettings['mode']; label: string }[] = [
+    { id: 'off', label: 'Off' },
+    { id: 'auto', label: 'Auto' },
+    { id: 'native', label: 'Native' },
+    { id: 'pseudo', label: 'Pseudo' },
+]
+
+function Slider({ label, value, min, max, step, fmt, title, def, disabled, onChange }: {
+    label: string; value: number; min: number; max: number; step: number; fmt: (v: number) => string
+    title?: string; def: number; disabled?: boolean; onChange: (v: number) => void
+}) {
+    return (
+        <React.Fragment>
+            <div className="upscaler_label upscaler_label_row" title={title}>
+                <span>{label}</span>
+                <span>{fmt(value)}</span>
+            </div>
+            <input className="upscaler_range" type="range" min={min} max={max} step={step} value={value} disabled={disabled}
+                title={title ? title + ' Double-click to reset.' : 'Double-click to reset.'}
+                onChange={e => onChange(parseFloat(e.target.value))}
+                onDoubleClick={() => onChange(def)}
+                onKeyDown={e => e.stopPropagation()} />
+        </React.Fragment>
+    )
+}
+
+export function hdrStatusText(status: VideoPipeline['status'], hdr: HdrSettings): string {
+    if (hdr.mode === 'off') return 'Off'
+    if (!status) return 'Waiting for video'
+    if (status.error && status.hdrOut === OUT_OFF) return 'Error: ' + status.error
+    const out = status.hdrOut === OUT_SCRGB ? 'Native HDR · scRGB'
+        : status.hdrOut === OUT_PQ ? 'Native HDR · HDR10 PQ'
+            : status.hdrOut === OUT_PSEUDO ? 'Pseudo-HDR' : 'Idle'
+    return `${out} — ${status.hdrReason}. Display: ${status.displayHdr ? 'HDR' : 'SDR'}.`
+}
+
+// Labels drawn over the calibration pattern (the pattern itself is in the shader).
+function PatternLabels({ native }: { native: boolean }) {
+    const colW = (PATTERN.x1 - PATTERN.x0) / PATTERN.cols
+    const row = (y: number, labels: string[], title: string) => (
+        <React.Fragment>
+            <div className="hdr_pattern_title" style={{ top: `calc(${y * 100}% - 30px)`, left: `${PATTERN.x0 * 100}%` }}>{title}</div>
+            {labels.map((l, i) => (
+                <div key={i} className="hdr_pattern_label" style={{ top: `calc(${y * 100}% - 14px)`, left: `${(PATTERN.x0 + colW * i) * 100}%`, width: `${colW * 100}%` }}>{l}</div>
+            ))}
+        </React.Fragment>
+    )
+    return (
+        <div id="component_hdr_pattern_labels">
+            {native
+                ? row(PATTERN.peakRow[0], PATTERN.peakNits.map(n => n + ' nits'), 'Peak: set "Display peak" to the brightest tile whose inner square you can still see')
+                : row(PATTERN.peakRow[0], PATTERN.whiteSteps.map(v => Math.round(v * 100) + '%'), 'Near white: every inner square should stay visible (lower Highlight boost if not)')}
+            {row(PATTERN.blackRow[0], PATTERN.blackSteps.map(v => Math.round(v * 100) + '%'), 'Near black: 0% should be true black, 2% just visible (adjust Black crush)')}
+            {row(PATTERN.rampRow[0], ['0%', '', '', '', '', '', '', '100%'], 'Grey ramp: smooth, no bands or flat ends')}
+        </div>
+    )
+}
+
+// Settings panel for HDR output. The pipeline itself lives in useVideoPipeline.
+export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; onClose: () => void; pipeline: VideoPipeline }) {
+    const { hdr, status, updateHdr: update } = pipeline
+    const { settings, setSettings } = useSettings()
+    const [advanced, setAdvanced] = React.useState(false)
+    const isLinux = typeof navigator !== 'undefined' && /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent)
+    const nativeOut = status && (status.hdrOut === OUT_SCRGB || status.hdrOut === OUT_PQ)
+    const showNative = hdr.mode === 'native' || (hdr.mode === 'auto' && (nativeOut || status?.displayHdr))
+    const showPseudo = hdr.mode === 'pseudo' || (hdr.mode === 'auto' && !nativeOut)
+    const off = hdr.mode === 'off'
+    const pct = (v: number) => Math.round(v * 100) + '%'
+
+    const nits = (v: number) => Math.round(v) + ' nits'
+    const patternOn = hdr.testPattern && !off
+
+    if (!open) return patternOn ? <PatternLabels native={!!nativeOut} /> : null
+    return (
+        <React.Fragment>
+        {patternOn && <PatternLabels native={!!nativeOut} />}
+        <div id="component_hdr_menu" onKeyDown={e => e.stopPropagation()} onKeyUp={e => e.stopPropagation()}>
+            <div className="upscaler_head">
+                <strong>HDR</strong>
+                <button className="upscaler_close" title="Close" onClick={onClose}><i className="fa-solid fa-xmark"></i></button>
+            </div>
+
+            <div className="upscaler_label">Mode</div>
+            <div className="upscaler_seg">
+                {MODES.map(m => (
+                    <button key={m.id} className={hdr.mode === m.id ? 'on' : ''} onClick={() => update({ mode: m.id })}>{m.label}</button>
+                ))}
+            </div>
+            <div className="hdr_note">
+                {hdr.mode === 'auto' && 'Real HDR output when the display is in HDR mode, pseudo-HDR otherwise.'}
+                {hdr.mode === 'native' && 'Always outputs real HDR. Highlights clip if the display is not in HDR mode.'}
+                {hdr.mode === 'pseudo' && 'HDR look on any display: brighter highlights, deeper blacks, more depth. Good for OLEDs and the Steam Deck.'}
+                {hdr.mode === 'off' && 'The stream is an SDR signal. HDR here expands it to HDR (like Windows AutoHDR).'}
+            </div>
+
+            {!off && (
+                <React.Fragment>
+                    <div className="upscaler_label">Preset</div>
+                    <div className="upscaler_seg">
+                        {HDR_PRESETS.map(p => (
+                            <button key={p.id} onClick={() => update(p.values)}>{p.label}</button>
+                        ))}
+                    </div>
+
+                    {showNative && (
+                        <Slider label="Highlight peak" value={hdr.peak} min={1} max={10} step={0.1} def={4}
+                            fmt={v => `${v.toFixed(1)}× · ${nits(v * hdr.paperWhite)}`}
+                            title="How bright the brightest highlights get, as a multiple of paper white. Above Display peak they roll off smoothly instead of clipping."
+                            onChange={v => update({ peak: v })} />
+                    )}
+                    {showPseudo && (
+                        <Slider label="Highlight boost" value={hdr.boost} min={1} max={3} step={0.05} def={1.6} fmt={v => v.toFixed(2) + '×'}
+                            title="Pseudo-HDR: how hard highlights are pushed before they roll off into white."
+                            onChange={v => update({ boost: v })} />
+                    )}
+                    <Slider label="Local contrast" value={hdr.localContrast} min={0} max={1} step={0.05} def={0.2} fmt={pct}
+                        title="Adds depth by lifting detail against its surroundings."
+                        onChange={v => update({ localContrast: v })} />
+                    <Slider label="Vibrance" value={hdr.vibrance} min={0.5} max={2} step={0.05} def={1.1} fmt={pct}
+                        title="Saturation, applied more to muted colours than already-saturated ones."
+                        onChange={v => update({ vibrance: v })} />
+
+                    <button className="hdr_advanced" onClick={() => setAdvanced(!advanced)}>
+                        <i className={'fa-solid ' + (advanced ? 'fa-chevron-down' : 'fa-chevron-right')}></i> Advanced
+                    </button>
+                    {advanced && (
+                        <React.Fragment>
+                            <Slider label="Highlight start" value={hdr.knee} min={0.3} max={0.95} step={0.01} def={0.7} fmt={pct}
+                                title="Brightness where expansion begins. Higher leaves more of the picture (and the HUD) at SDR level."
+                                onChange={v => update({ knee: v })} />
+                            <Slider label="Black crush" value={hdr.blackCrush} min={0} max={0.08} step={0.005} def={0.015} fmt={v => (v * 100).toFixed(1) + '%'}
+                                title="Pulls near-black to true black. Hides compression noise in dark scenes on OLEDs."
+                                onChange={v => update({ blackCrush: v })} />
+                            {showPseudo && (
+                                <Slider label="Brightness reserve" value={hdr.reserve} min={1} max={2} step={0.05} def={1} fmt={v => v.toFixed(2) + '×'}
+                                    title="Pseudo-HDR: darkens everything except highlights by this much. Raise the screen brightness to match and highlights get real extra headroom."
+                                    onChange={v => update({ reserve: v })} />
+                            )}
+
+                            <div className="upscaler_label">Shadows</div>
+                            <div className="upscaler_seg">
+                                <button className={hdr.gamma22 ? 'on' : ''} onClick={() => update({ gamma22: true })}>Gamma 2.2 (deep)</button>
+                                <button className={!hdr.gamma22 ? 'on' : ''} onClick={() => update({ gamma22: false })}>sRGB</button>
+                            </div>
+
+                            {hdr.mode !== 'pseudo' && (
+                                <React.Fragment>
+                                    <div className="upscaler_label">Native signal</div>
+                                    <div className="upscaler_seg">
+                                        <button className={hdr.signal === 'scrgb' ? 'on' : ''} onClick={() => update({ signal: 'scrgb' })}>scRGB (OS white)</button>
+                                        <button className={hdr.signal === 'pq' ? 'on' : ''} onClick={() => update({ signal: 'pq' })}>HDR10 PQ</button>
+                                    </div>
+
+                                </React.Fragment>
+                            )}
+                        </React.Fragment>
+                    )}
+
+                    <div className="upscaler_label hdr_section">Calibration</div>
+                    <label className="upscaler_opt upscaler_check">
+                        <input type="checkbox" checked={hdr.testPattern} onChange={e => update({ testPattern: e.target.checked })} />
+                        <span>Show test pattern<small>Replaces the stream while on. Make the window fullscreen first.</small></span>
+                    </label>
+                    {hdr.testPattern && (
+                        <ol className="hdr_steps">
+                            {showNative && <li>Peak row: set <b>Display peak</b> to the brightest tile whose inner square is still visible.</li>}
+                            {showNative && hdr.signal === 'scrgb' && <li>Set <b>Windows SDR white</b> to match Settings › Display › HDR › &quot;SDR content brightness&quot; (80 + 4 nits per step on most PCs).</li>}
+                            {showNative && <li>Set <b>Paper white</b> to how bright you want normal content (203 nits is the reference, ~100–150 for a dark room).</li>}
+                            <li>Black row: raise <b>Black crush</b> until 0% is fully black, but keep 2% visible.</li>
+                            {showPseudo && <li>White row: lower <b>Highlight boost</b> if inner squares near 100% vanish.</li>}
+                        </ol>
+                    )}
+                    {showNative && (
+                        <React.Fragment>
+                            <Slider label="Display peak" value={hdr.displayPeak} min={200} max={4000} step={10} def={1000} fmt={nits}
+                                title="Your display's real maximum brightness. Highlights roll off into it instead of clipping. Find it with the test pattern."
+                                onChange={v => update({ displayPeak: v })} />
+                            <Slider label="Paper white" value={hdr.paperWhite} min={80} max={400} step={1} def={203} fmt={nits}
+                                title="Brightness of normal (SDR-level) content. 203 nits is the BT.2408 reference."
+                                onChange={v => update({ paperWhite: v })} />
+                            {hdr.signal === 'scrgb' && (
+                                <Slider label="Windows SDR white" value={hdr.osSdrWhite} min={80} max={480} step={1} def={203} fmt={nits}
+                                    title="The OS's SDR white level (Windows: Settings › Display › HDR › SDR content brightness). Lets scRGB output hit exact nits."
+                                    onChange={v => update({ osSdrWhite: v })} />
+                            )}
+                        </React.Fragment>
+                    )}
+                    <button className="hdr_advanced" onClick={() => update({ ...DEFAULT_HDR, mode: hdr.mode })} title="Reset all HDR settings (keeps the mode)">
+                        <i className="fa-solid fa-rotate-left"></i> Reset to defaults
+                    </button>
+                </React.Fragment>
+            )}
+
+            {isLinux && (
+                <label className="upscaler_opt upscaler_check" title="Runs Greenlight as a native Wayland app with the color-management protocol, so KDE Plasma (and other compositors that support it) can show real HDR. Takes effect after a restart.">
+                    <input type="checkbox" checked={!!settings.video_hdr_wayland}
+                        onChange={e => setSettings({ ...settings, video_hdr_wayland: e.target.checked })} />
+                    <span>Native HDR on Linux (Wayland)<small>Restart Greenlight to apply. For KDE Plasma with HDR on (Bazzite / Steam Deck desktop mode). Game Mode runs through Xwayland, so it uses pseudo-HDR.</small></span>
+                </label>
+            )}
+            {!canvasHdrSupported() && hdr.mode !== 'off' && hdr.mode !== 'pseudo' && (
+                <div className="hdr_note">This build of Chromium doesn&apos;t expose canvas HDR, so only pseudo-HDR is available.</div>
+            )}
+
+            <div className="upscaler_status">{hdrStatusText(status, hdr)}</div>
+        </div>
+        </React.Fragment>
+    )
+}

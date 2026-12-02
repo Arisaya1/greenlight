@@ -11,6 +11,8 @@ import UpscalerMenu from './upscalermenu'
 import FrameTimeOverlay from './frametimeoverlay'
 import { FramePacer, PacingMode } from '../../lib/framepacer'
 import { useSettings } from '../../context/userContext'
+import HdrMenu from './hdrmenu'
+import useVideoPipeline from './usevideopipeline'
 import { useTranslation } from 'react-i18next'
 
 interface StreamComponentProps {
@@ -39,6 +41,8 @@ function StreamComponent({
     const [micStatus, setMicStatus] = React.useState(false)
     const [upscalerOpen, setUpscalerOpen] = React.useState(false)
     const [frameTimesOpen, setFrameTimesOpen] = React.useState(false)
+    const [hdrOpen, setHdrOpen] = React.useState(false)
+    const pipeline = useVideoPipeline()
     const [waitingSeconds, setWaitingSeconds] = React.useState(0)
 
 
@@ -462,7 +466,10 @@ function StreamComponent({
                             textAlign: 'right',
                         }}>
                             <Button label={<span><i className="fa-solid fa-wand-magic-sparkles"></i> Upscale</span>} title="Upscaler settings" className={upscalerOpen ? 'btn-primary' : 'btn'} onClick={(e) => {
-                                e.target.blur(); setUpscalerOpen(!upscalerOpen)
+                                e.target.blur(); setHdrOpen(false); setUpscalerOpen(!upscalerOpen)
+                            }}></Button> &nbsp;
+                            <Button label={<span><i className="fa-solid fa-sun"></i> HDR</span>} title="HDR settings" className={hdrOpen ? 'btn-primary' : 'btn'} onClick={(e) => {
+                                e.target.blur(); setUpscalerOpen(false); setHdrOpen(!hdrOpen)
                             }}></Button> &nbsp;
                             <Button label={<i className="fa-solid fa-stopwatch"></i>} title="Frame times" className={frameTimesOpen ? 'btn-primary' : 'btn'} onClick={(e) => {
                                 e.target.blur(); setFrameTimesOpen(!frameTimesOpen)
@@ -474,7 +481,8 @@ function StreamComponent({
                     </div>
                 </div>
 
-                <UpscalerMenu open={upscalerOpen} onClose={() => setUpscalerOpen(false)} />
+                <UpscalerMenu open={upscalerOpen} onClose={() => setUpscalerOpen(false)} pipeline={pipeline} />
+                <HdrMenu open={hdrOpen} onClose={() => setHdrOpen(false)} pipeline={pipeline} />
                 <FrameTimeOverlay open={frameTimesOpen} xPlayer={xPlayer} onClose={() => setFrameTimesOpen(false)}
                     pacing={pacingMode} onPacing={setPacingMode} />
 

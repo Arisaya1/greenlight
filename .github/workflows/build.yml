@@ -97,6 +97,9 @@ jobs:
       - name: Run tests
         run: yarn desktop test
 
+      - name: Run HDR pipeline GPU tests (SwiftShader)
+        run: yarn desktop test:hdr
+
 
   cachedeps:
     name: "Global: Generate cached sources"
