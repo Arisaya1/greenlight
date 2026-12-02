@@ -292,7 +292,7 @@ export function diagnose(r: PacingReport): string[] {
     if (r.upscalerGpuMs !== null && r.upscalerGpuMs > budget * 0.85) {
         out.push({
             score: 5 + r.upscalerGpuMs / budget,
-            text: `Upscaler: ${r.upscalerGpuMs.toFixed(1)} ms GPU per frame vs a ${budget.toFixed(1)} ms budget. Pick a lighter shader or turn it off.`,
+            text: `Upscaler: ${r.upscalerGpuMs.toFixed(1)} ms GPU per frame vs a ${budget.toFixed(1)} ms budget. Turn the upscaler off.`,
         })
     }
 
