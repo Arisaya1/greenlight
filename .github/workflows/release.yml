@@ -1,0 +1,86 @@
+name: Publish release
+
+# Publishes a GitHub release from the artifacts of a finished "Build Workflow" run,
+# so the release ships exactly the files that run built and tested.
+#   gh api -X POST repos/{owner}/{repo}/actions/workflows/release.yml/dispatches \
+#     -f ref=feat/glsl-upscaler -f inputs[run_id]=<build run id> -f inputs[tag]=v2.5.0 ...
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Build Workflow run to take the files from'
+        required: true
+        type: string
+      tag:
+        description: 'Release tag, e.g. v2.5.0'
+        required: true
+        type: string
+      commit:
+        description: 'Commit the tag points at (the commit the build ran on)'
+        required: true
+        type: string
+      title:
+        description: 'Release title'
+        required: true
+        type: string
+      notes:
+        description: 'Release notes (Markdown)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    name: Publish release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v7
+        with:
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/
+
+      - name: Collect and name release files
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          v="${TAG#v}"
+          mkdir release
+          ls -laR artifacts/
+          cp artifacts/release-greenlight-v2.flatpak/greenlight.flatpak "release/Greenlight-${v}-x86_64.flatpak"
+          cp artifacts/greenlight-linux.AppImage/*.AppImage "release/Greenlight-${v}-x86_64.AppImage"
+          cp artifacts/greenlight-linux.deb/*.deb "release/greenlight-desktop_${v}_amd64.deb"
+          cp artifacts/greenlight-win.zip/*Setup*.exe "release/Greenlight-Setup-${v}.exe"
+          cp artifacts/greenlight-win.zip/*.zip "release/Greenlight-${v}-win-portable.zip"
+          if ls artifacts/greenlight-macos.dmg/*.dmg >/dev/null 2>&1; then
+            cp artifacts/greenlight-macos.dmg/*.dmg "release/Greenlight-${v}-universal.dmg"
+          fi
+          (cd release && sha256sum * | tee SHA256SUMS.txt)
+
+      - name: Write release notes
+        env:
+          NOTES: ${{ inputs.notes }}
+        run: printf '%s\n' "$NOTES" > notes.md
+
+      - name: Create release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag }}
+          target_commitish: ${{ inputs.commit }}
+          name: ${{ inputs.title }}
+          body_path: notes.md
+          prerelease: ${{ inputs.prerelease }}
+          draft: false
+          make_latest: true
+          files: release/*
