@@ -75,7 +75,6 @@ export default function FrameTimeOverlay({ open, xPlayer, onClose, pacing, onPac
             cancelAnimationFrame(raf)
             monitor?.destroy()
         }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [open, xPlayer])
 
     if (!open) return null

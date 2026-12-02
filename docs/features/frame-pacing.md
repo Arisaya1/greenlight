@@ -1,6 +1,6 @@
 # Frame pacing: even frame times, no skipped frames
 
-Branch: `feat/frame-pacing` (on top of `feat/glsl-upscaler`)
+Branch: `feat/frame-pacing` (merged into `feat/glsl-upscaler` for 2.5.0)
 
 ## The problem
 
