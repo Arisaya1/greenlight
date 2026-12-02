@@ -39,7 +39,7 @@ export const defaultSettings = {
 
     video_enabled: true,
     // Frame pacing: show stream frames on the console's clock instead of as they arrive.
-    // 'off' = stock Chromium, 'auto' = delay sized to cover 95% of late frames, 'smooth' = 99.5%
+    // 'off' = stock Chromium; 'auto' / 'smooth' cover 90% / 99% of late frames (see lib/framepacer.ts)
     video_frame_pacing: 'off',
     video_vaapi: false, // Linux: VA-API hardware video decoding (Chromium decodes in software there by default). Needs a restart.
     audio_enabled: true,

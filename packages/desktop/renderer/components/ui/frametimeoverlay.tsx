@@ -92,7 +92,7 @@ export default function FrameTimeOverlay({ open, xPlayer, onClose, pacing, onPac
                 <span>Frame pacing</span>
                 {(['off', 'auto', 'smooth'] as PacingMode[]).map(m => (
                     <button key={m} className={pacing === m ? 'on' : ''} onClick={() => onPacing(m)}>
-                        {m === 'off' ? 'Off' : m === 'auto' ? 'Auto' : 'Smooth'}
+                        {{ off: 'Off', auto: 'Auto', smooth: 'Smooth' }[m]}
                     </button>
                 ))}
             </div>

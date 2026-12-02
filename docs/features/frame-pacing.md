@@ -23,24 +23,32 @@ VSync was tried first and dropped: it added latency without touching the cause.
 1. Reads decoded frames from a clone of the stream's video track with `MediaStreamTrackProcessor`.
 2. Maps each frame's RTP timestamp onto the local clock. The base is the earliest any frame has arrived over the last 3 s, adjusted slowly for clock drift.
 3. Shows each frame at `its RTP time + base + delay` on a canvas over the video, in `requestAnimationFrame`. The `<video>` keeps playing underneath at opacity 0, so input, sizing and the existing code paths are unchanged.
-4. The delay adapts to how late frames really arrive. It grows at once when needed and shrinks by ~6 ms/s:
-   - **Auto:** covers 90% of late frames, at most 33 ms. A frame later than that is shown as soon as it arrives, never skipped.
-   - **Smooth:** covers 99%, at most 100 ms, for bad Wi-Fi.
-5. It never skips a frame unless it falls more than two frames behind (e.g. the window was hidden), then catches up.
+4. The base delay covers a share of how late frames really arrive. **Auto** covers 90%, at most 40 ms. **Smooth** covers 99%, at most 100 ms.
+5. **A frame later than its slot shifts the whole schedule** by its lateness. The frames after it stay evenly spaced: one held frame, no fast-forward through the queue. The schedule then plays ~2.5% fast (0.4 ms per frame) until it's back at the base delay, which isn't visible.
+6. **Hiccups:** if it's carrying more extra delay than 100 ms (Auto) or 150 ms (Smooth) with a backlog queued, it skips the backlog a frame at a time instead of replaying the whole stall late.
+7. Otherwise it never skips a frame.
+
+A "Low latency" mode covering 75% was tried and removed: with the schedule shift, late frames push the delay up anyway, so it measured ~12 ms added against Auto's ~8.5 ms.
 
 With the upscaler on, the pacer hands each frame to the upscaler (`pacerBridge`) at its scheduled time, so upscaled output is paced too.
 
-### Measured (same live stream, network jitter ~±12 ms at the time)
+### Measured (live stream, 12 s per mode, 240 Hz display)
 
 | | Off (stock) | Auto | Smooth |
 |---|---|---|---|
-| On screen | 50 fps | 60 fps | 60 fps |
-| Frame time | 20.0 ± 10.4 ms | 16.7 ± 4.5 ms | 16.7 ± 1.1 ms |
-| Worst 1% / max | 54 / 67 ms | 38 / 46 ms | 21 / 21 ms |
-| Skipped (per 240 frames) | 49 | 0-1 | 0 |
-| Added latency | – | ~15-18 ms | ~43-50 ms |
+| On screen | 58.6 fps | 60 fps | 60 fps |
+| Frame time | 17.1 ± 6.9 ms | 16.7 ± 2.2 ms | 16.7 ± 1.9 ms |
+| Max gap | 58 ms | 29 ms | 21 ms |
+| Held frames (> 25 ms) | 63 | ~1/s | 0 |
+| Fast-forward blips (< 10 ms) | 88 | 0 | 0 |
+| Skipped | 16 | 0 | 0 |
+| Added latency | – | ~8.5 ms | ~24 ms |
 
-On a calmer network (earlier sample, jitter ~±5 ms), Auto would need much less delay.
+"Added latency" is the pacing delay minus the median frame's lateness, i.e. the average extra wait compared to Off.
+
+### Where the jitter comes from
+
+Recorded alongside per-frame lateness: 5 ms RTT, 0 packets lost, 8 NACKs in 20 s, 13.6 Mbps, 3 ms frame assembly, 0.3 ms decode. Late frames (10 % arrive 28+ ms late) don't line up with loss, retransmits, keyframes or frame size. That points at Wi-Fi airtime/power saving or the console's capture/encode timing, not bandwidth. Pacing trades a few ms of latency for evenness, and a wired connection is what reduces the jitter itself.
 
 ## Other changes
 

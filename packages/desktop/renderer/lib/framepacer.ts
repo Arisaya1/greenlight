@@ -23,6 +23,8 @@ export interface PacerStats {
     addedMs: number // latency added vs. no pacing: delayMs minus the median lateness
     lateP95: number // how late frames arrive vs. the source clock, 95th percentile
     dropped: number // frames closed without being shown (total)
+    shifts: number // late frames absorbed by shifting the schedule (total)
+    resyncs: number // hiccups where the pacer jumped ahead (total)
     shown: number
 }
 
@@ -36,13 +38,17 @@ export const pacerBridge: {
 const RTP_HZ = 90 // video RTP clock is 90 kHz = 90 ticks per ms
 const LATE_WINDOW_MS = 3000
 const MAX_QUEUE = 8
-// How much of the network's lateness each mode covers, and the most delay it may add.
-// A frame later than the delay is shown as soon as it arrives (one long + one short
-// interval) instead of holding every frame back for the worst case.
+// pct/maxMs: the base delay covers this share of late frames, up to maxMs.
+// A frame later than that shifts the whole schedule by its lateness, so the frames
+// after it stay evenly spaced (one held frame, no fast-forward). The schedule then
+// plays ~2.5% fast until it is back on the base delay, which is not visible.
+// resyncMs: a frame later than this is a hiccup, not jitter: jump to it and drop the
+// backlog instead of carrying that much latency forward.
 const MODES = {
-    auto: { pct: 0.90, maxMs: 33 },
-    smooth: { pct: 0.99, maxMs: 100 },
+    auto: { pct: 0.90, maxMs: 40, resyncMs: 100 },
+    smooth: { pct: 0.99, maxMs: 100, resyncMs: 150 },
 }
+const CATCHUP_MS_PER_FRAME = 0.4
 
 function percentile(a: number[], p: number) {
     if (!a.length) return 0
@@ -53,7 +59,7 @@ function percentile(a: number[], p: number) {
 export class FramePacer {
     readonly mode: PacingMode
     samples: FrameSample[] = [] // same shape the frame-time overlay reads from rVFC
-    stats: PacerStats = { delayMs: 0, addedMs: 0, lateP95: 0, dropped: 0, shown: 0 }
+    stats: PacerStats = { delayMs: 0, addedMs: 0, lateP95: 0, dropped: 0, shifts: 0, resyncs: 0, shown: 0 }
 
     private video: HTMLVideoElement
     private track: MediaStreamTrack
@@ -73,6 +79,10 @@ export class FramePacer {
     private base: number | null = null
     private offsets: { t: number; o: number }[] = []
     private delay = 0
+    private target = 0 // base delay for the mode; delay sits above it after late frames
+    private resyncMs = 100
+    private frameMs = 1000 / 60 // source frame interval, from the RTP clock
+    private lastRtpMs: number | null = null
     private lastShownAt = 0
     private lastShownArrival = 0
     private vsync = 1000 / 60
@@ -101,6 +111,7 @@ export class FramePacer {
 
         pacerBridge.pacer = this
         pacerProbe.samples = this.samples
+        if (process.env.NODE_ENV !== 'production') (window as any).__glPacer = this // for dbg/ probes
         this.readLoop()
         this.raf = requestAnimationFrame(this.tick)
     }
@@ -172,11 +183,27 @@ export class FramePacer {
         }
 
         const late = this.offsets.map(x => x.o - this.base)
-        const cfg = MODES[this.mode === 'smooth' ? 'smooth' : 'auto']
-        const need = Math.min(percentile(late, cfg.pct) + 2, cfg.maxMs)
-        // grow at once, shrink gradually (~6 ms/s): a too-small delay shows up as an uneven frame
-        if (need > this.delay) this.delay = need
-        else this.delay = Math.max(need, this.delay - 0.1)
+        const cfg = MODES[this.mode === 'off' ? 'auto' : this.mode]
+        const target = Math.min(percentile(late, cfg.pct) + 2, cfg.maxMs)
+        if (this.delay < target) this.delay = target // one slightly longer frame, then even again
+        else this.delay = Math.max(target, this.delay - CATCHUP_MS_PER_FRAME)
+
+        this.target = target
+        this.resyncMs = cfg.resyncMs
+        if (this.lastRtpMs !== null) {
+            const d = rtpMs - this.lastRtpMs
+            if (d > 0 && d < 100) this.frameMs += (d - this.frameMs) * 0.05
+        }
+        this.lastRtpMs = rtpMs
+
+        // Already past its slot? Shift the schedule so this frame is on time and the
+        // ones after it stay evenly spaced. After a long hiccup, tick() drops the
+        // backlog that piles up behind it instead of keeping all that latency.
+        const behind = arrival - (rtpMs + this.base + this.delay)
+        if (behind > 0) {
+            this.delay += behind
+            this.stats.shifts++
+        }
         this.stats.delayMs = this.delay
         this.stats.addedMs = Math.max(0, this.delay - percentile(late, 0.5))
         this.stats.lateP95 = percentile(late, 0.95)
@@ -206,12 +233,26 @@ export class FramePacer {
         }
         this.rafLast = t
 
+        // Hiccup catch-up: carrying more extra delay than resyncMs while frames are
+        // queued means a burst arrived after a stall. Skip queued frames (each one
+        // skipped takes a frame's worth of delay off) rather than replaying the
+        // whole stall late.
+        let skipped = 0
+        if (this.delay - this.target > this.resyncMs && this.queue.length >= 2) {
+            this.stats.resyncs++
+            while (this.delay - this.target > this.frameMs && this.queue.length >= 2) {
+                this.queue.shift().frame.close()
+                this.stats.dropped++
+                skipped++
+                this.delay = Math.max(this.target, this.delay - this.frameMs)
+            }
+        }
+
         let n = 0
         while (n < this.queue.length && this.due(this.queue[n], t)) n++
         if (n === 0) return
         // show the oldest due frame so none are skipped; only catch up (drop) when
         // more than two are overdue, e.g. after the window was hidden
-        let skipped = 0
         while (n > 2) {
             this.queue.shift().frame.close()
             this.stats.dropped++

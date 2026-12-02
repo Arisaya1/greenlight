@@ -103,7 +103,7 @@ function SettingsVideo() {
                             <option value='auto'>{t('settings.videoAudio.pacingAuto', 'Auto')}</option>
                             <option value='smooth'>{t('settings.videoAudio.pacingSmooth', 'Smooth')}</option>
                         </select><br />
-                        <small>{t('settings.videoAudio.pacingDescription', 'Off: frames are shown the moment they arrive, so network jitter makes frame times uneven and frames that arrive close together get skipped. Auto: frames are shown on the console\'s own clock, evenly spaced, with just enough delay to cover late frames (usually 5-15 ms). Smooth: more delay, for jittery Wi-Fi. Also switchable live from the Frame times overlay (stopwatch on the stream bar).')}</small>
+                        <small>{t('settings.videoAudio.pacingDescription', 'Off: frames are shown the moment they arrive, so network jitter makes frame times uneven and frames that arrive close together get skipped. Auto and Smooth show frames on the console\'s own clock, evenly spaced, held back just enough to cover late frames. Auto: about 10 ms of added latency, an occasional held frame on jittery networks. Smooth: about 25 ms, for jittery Wi-Fi. Also switchable for the current stream from the Frame times overlay (stopwatch on the stream bar).')}</small>
                     </p>
 
                     { isLinux && (
