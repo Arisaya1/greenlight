@@ -8,6 +8,9 @@ import uPlot from 'uplot'
 import Ipc from '../../lib/ipc'
 import startStallWatchdog from '../../lib/stallwatchdog'
 import UpscalerMenu from './upscalermenu'
+import FrameTimeOverlay from './frametimeoverlay'
+import { FramePacer, PacingMode } from '../../lib/framepacer'
+import { useSettings } from '../../context/userContext'
 import { useTranslation } from 'react-i18next'
 
 interface StreamComponentProps {
@@ -22,6 +25,7 @@ function StreamComponent({
     xPlayer,
 }: StreamComponentProps) {
     const { t } = useTranslation()
+    const { settings } = useSettings()
 
     function performance_now_seconds() {
         return performance.now() / 1000.0
@@ -34,6 +38,7 @@ function StreamComponent({
 
     const [micStatus, setMicStatus] = React.useState(false)
     const [upscalerOpen, setUpscalerOpen] = React.useState(false)
+    const [frameTimesOpen, setFrameTimesOpen] = React.useState(false)
     const [waitingSeconds, setWaitingSeconds] = React.useState(0)
 
 
@@ -177,6 +182,14 @@ function StreamComponent({
         }, droppedData, document.getElementById('component_streamcomponent_debug_webrtc_dropped'))
 
         webRtcStatsInterval = setInterval(() => {
+            // getStats + rebuilding the chart arrays 30x a second costs main-thread time
+            // that shows up as frame-time spikes, so only do it while the panel is open
+            if (debugElement === null) {
+                debugElement = document.getElementById('component_streamcomponent_debug')
+            }
+            if (debugElement === null || debugElement.className.includes('hidden')) {
+                return
+            }
             if (xPlayer._webrtcClient !== undefined) {
                 xPlayer._webrtcClient.getStats().then((stats) => {
                     let statsOutput = ''
@@ -284,6 +297,35 @@ function StreamComponent({
             setMicStatus(false)
         }
     }
+
+    // Frame pacing. Settings > Video sets the default; the Frame times overlay switches it
+    // for this stream only (saving settings mid-stream re-renders the stream page, which
+    // re-binds the player). Attaches to the video track once it exists, and again if the
+    // player replaces it.
+    const [pacingMode, setPacingMode] = React.useState<PacingMode>((settings.video_frame_pacing || 'off') as PacingMode)
+    React.useEffect(() => {
+        if (pacingMode === 'off' || !FramePacer.supported()) return
+        let pacer: FramePacer | null = null
+        let track: MediaStreamTrack | null = null
+        const attach = () => {
+            const v = document.querySelector('#streamComponent video') as HTMLVideoElement | null
+            const tr = v && v.srcObject instanceof MediaStream ? v.srcObject.getVideoTracks()[0] || null : null
+            if (tr === track && (pacer || !tr)) return
+            pacer?.destroy()
+            pacer = null
+            track = tr
+            if (v && tr && tr.readyState === 'live') {
+                pacer = new FramePacer(v, tr, pacingMode)
+                console.log('[framepacer] pacing stream frames, mode', pacingMode)
+            }
+        }
+        attach()
+        const timer = setInterval(attach, 1000)
+        return () => {
+            clearInterval(timer)
+            pacer?.destroy()
+        }
+    }, [pacingMode])
 
     function streamDisconnect() {
         document.getElementById('streamComponentHolder').innerHTML = ''
@@ -422,6 +464,9 @@ function StreamComponent({
                             <Button label={<span><i className="fa-solid fa-wand-magic-sparkles"></i> Upscale</span>} title="Upscaler settings" className={upscalerOpen ? 'btn-primary' : 'btn'} onClick={(e) => {
                                 e.target.blur(); setUpscalerOpen(!upscalerOpen)
                             }}></Button> &nbsp;
+                            <Button label={<i className="fa-solid fa-stopwatch"></i>} title="Frame times" className={frameTimesOpen ? 'btn-primary' : 'btn'} onClick={(e) => {
+                                e.target.blur(); setFrameTimesOpen(!frameTimesOpen)
+                            }}></Button> &nbsp;
                             <Button label={<i className="fa-solid fa-bug"></i>} title={t("streamWindow.debugTitle")} onClick={(e) => {
                                 e.target.blur(); toggleDebug()
                             }}></Button>
@@ -430,6 +475,8 @@ function StreamComponent({
                 </div>
 
                 <UpscalerMenu open={upscalerOpen} onClose={() => setUpscalerOpen(false)} />
+                <FrameTimeOverlay open={frameTimesOpen} xPlayer={xPlayer} onClose={() => setFrameTimesOpen(false)}
+                    pacing={pacingMode} onPacing={setPacingMode} />
 
                 <div id="component_streamcomponent_debug" className='hidden'>
                     <p>{t("streamWindow.debugTitle")}:</p>

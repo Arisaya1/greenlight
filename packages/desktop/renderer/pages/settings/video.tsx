@@ -32,6 +32,16 @@ function SettingsVideo() {
         })
     }
 
+    const isLinux = typeof navigator !== 'undefined' && /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent)
+
+    // GPU flags are read when the app starts, so these offer a restart
+    function setRestartSetting(patch){
+        setSettings({ ...settings, ...patch })
+        if (confirm(t('settings.videoAudio.restartConfirm', 'This takes effect after a restart. Restart Greenlight now?'))) {
+            setTimeout(() => Ipc.send('app', 'restart'), 300)
+        }
+    }
+
     function setAudioEnabled(){
         setSettings({
             ...settings,
@@ -81,6 +91,30 @@ function SettingsVideo() {
                         </label><br />
                         <small>{t('settings.videoAudio.forceLowResDescription')}</small>
                     </p>
+                </Card>
+
+                <Card>
+                    <h1>{t('settings.videoAudio.pacingTitle', 'Frame pacing')}</h1>
+
+                    <p>
+                        <label>{t('settings.videoAudio.pacingLabel', 'Frame pacing')}</label>
+                        <select value={ settings.video_frame_pacing || 'off' } onChange={(e) => setSettings({ ...settings, video_frame_pacing: e.target.value })}>
+                            <option value='off'>{t('settings.videoAudio.pacingOff', 'Off')}</option>
+                            <option value='auto'>{t('settings.videoAudio.pacingAuto', 'Auto')}</option>
+                            <option value='smooth'>{t('settings.videoAudio.pacingSmooth', 'Smooth')}</option>
+                        </select><br />
+                        <small>{t('settings.videoAudio.pacingDescription', 'Off: frames are shown the moment they arrive, so network jitter makes frame times uneven and frames that arrive close together get skipped. Auto and Smooth show frames on the console\'s own clock, evenly spaced, held back just enough to cover late frames. Auto: about 10 ms of added latency, an occasional held frame on jittery networks. Smooth: about 25 ms, for jittery Wi-Fi. Also switchable for the current stream from the Frame times overlay (stopwatch on the stream bar).')}</small>
+                    </p>
+
+                    { isLinux && (
+                        <p>
+                            <label>{t('settings.videoAudio.vaapiLabel', 'Hardware video decoding (VA-API)')}</label>
+                            <label style={{ minWidth: 0 }}>
+                                <input type='checkbox' onChange={() => setRestartSetting({ video_vaapi: !settings.video_vaapi })} checked={settings.video_vaapi === true} />&nbsp; ({ settings.video_vaapi ? t('settings.videoAudio.enabledLabel') : t('settings.videoAudio.disabledLabel')})
+                            </label><br />
+                            <small>{t('settings.videoAudio.vaapiDescription', 'On Linux the stream is decoded on the CPU unless this is on, which causes stalls of 30-70 ms. If video goes black or corrupt after turning it on, your GPU driver does not support it: turn it off again. Needs a restart.')}</small>
+                        </p>
+                    )}
                 </Card>
 
                 <Card>

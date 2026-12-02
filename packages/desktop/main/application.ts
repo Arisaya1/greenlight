@@ -11,6 +11,7 @@ import xboxWebApi from 'xbox-webapi'
 import xCloudApi from './helpers/xcloudapi'
 
 import pkg from '../package.json'
+import { defaultSettings } from '../renderer/context/userContext.defaults'
 
 import i18n from 'i18next';
 
@@ -56,6 +57,16 @@ export default class Application {
         // ElectronApp.commandLine.appendSwitch('ignore-gpu-blocklist')
         // ElectronApp.commandLine.appendSwitch('no-sandbox')
         ElectronApp.commandLine.appendSwitch('enable-zero-copy')
+
+        // GPU switches are read once at startup, so this needs a restart to change.
+        const savedSettings = { ...defaultSettings, ...(this._store.get('settings', {}) as object) }
+
+        // Linux: Chromium decodes video in software unless VA-API is switched on. A CPU
+        // decoder that falls behind on a big frame shows up as 30-70 ms stalls.
+        if (process.platform === 'linux' && savedSettings.video_vaapi === true) {
+            console.log(__filename+'[constructor()] VA-API hardware video decoding enabled by settings')
+            ElectronApp.commandLine.appendSwitch('enable-features', 'AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder')
+        }
 
         this.readStartupFlags()
         this.loadApplicationDefaults()
