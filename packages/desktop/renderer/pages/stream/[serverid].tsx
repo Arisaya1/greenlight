@@ -9,6 +9,36 @@ import StreamPreload from '../../components/ui/streampreload'
 import Ipc from '../../lib/ipc'
 import { useTranslation } from 'react-i18next'
 
+// The console only learns our addresses from the one batch of candidates we
+// send, so wait for gathering to finish: the public (STUN) candidates arrive
+// after the local ones, and on mobile or CGNAT networks only those work.
+// Never rejects; on timeout we send whatever has been gathered so far.
+function waitForIceGathering(peerConnection: RTCPeerConnection | undefined, timeoutMs: number): Promise<void> {
+    return new Promise((resolve) => {
+        if(peerConnection === undefined || peerConnection.iceGatheringState === 'complete'){
+            resolve()
+            return
+        }
+
+        const done = () => {
+            clearTimeout(timer)
+            peerConnection.removeEventListener('icegatheringstatechange', onChange)
+            resolve()
+        }
+        const onChange = () => {
+            if(peerConnection.iceGatheringState === 'complete'){
+                done()
+            }
+        }
+        const timer = setTimeout(() => {
+            console.warn('ICE gathering did not complete within', timeoutMs, 'ms; sending the candidates gathered so far')
+            done()
+        }, timeoutMs)
+
+        peerConnection.addEventListener('icegatheringstatechange', onChange)
+    })
+}
+
 function Stream() {
     const router = useRouter()
     const { settings } = useSettings()
@@ -65,6 +95,8 @@ function Stream() {
                 }).then((sdpResult:any) => {
                     xPlayer.setRemoteOffer(sdpResult.sdp)
 
+                    return waitForIceGathering(xPlayer._webrtcClient, 5000)
+                }).then(() => {
                     // Gather candidates
                     const iceCandidates = xPlayer.getIceCandidates()
                     const candidates = []
