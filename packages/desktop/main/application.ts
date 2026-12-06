@@ -71,6 +71,12 @@ export default class Application {
             ElectronApp.commandLine.appendSwitch('enable-features', 'AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder')
         }
 
+        // Low-latency input: let the renderer get a 'gamepadrawinputchanged' event per
+        // controller change (Chromium DevTrial since M147) instead of only polling.
+        if (savedSettings.input_lowlatency === true) {
+            ElectronApp.commandLine.appendSwitch('enable-blink-features', 'GamepadRawInputChangeEvent')
+        }
+
         this.readStartupFlags()
         this.loadApplicationDefaults()
 

@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><body style="margin:0;background:#000">
+<div id="holder" style="position:fixed;inset:0"></div>
+<script src="video-lab-loopback.js"></script>
+<script src="pacer.bundle.js"></script>
+<script>
+// Greenlight's own FramePacer (renderer/lib/framepacer.ts, bundled) on a loopback
+// stream, against the stock <video> showing the same frames. Joined per frame on the
+// RTP timestamp:
+//   video  : receiveTime -> expectedDisplayTime (rVFC) - what pacing Off shows
+//   pacer  : receiveTime -> the moment FramePacer draws the frame
+// Optional synthetic jitter: frames are held back on the sender by 0..jitterMs, like
+// Wi-Fi bursts, so Auto/Smooth have something to smooth out.
+async function runPacer(mode, { secs = 8, jitterMs = 0 } = {}) {
+    const L = await loopback(1280, 720, 60, { jitterMs })
+    const v = document.createElement('video'); v.muted = true; v.srcObject = L.stream
+    v.style.cssText = 'width:100%;height:100%;object-fit:contain'
+    document.getElementById('holder').appendChild(v); await v.play()
+    const byRtp = new Map(), get = k => byRtp.get(k) || (byRtp.set(k, {}), byRtp.get(k))
+    const cb = (now, m) => { const e = get(m.rtpTimestamp); e.recv = m.receiveTime; e.expect = m.expectedDisplayTime; v.requestVideoFrameCallback(cb) }
+    v.requestVideoFrameCallback(cb)
+    let pacer = null
+    if (mode !== 'off') {
+        pacer = new FramePacer(v, L.track, mode)
+        const show = pacer.show.bind(pacer)
+        pacer.show = (q, t, skipped) => { get(q.frame.metadata().rtpTimestamp).drawn = performance.now(); show(q, t, skipped) }
+    }
+    await new Promise(r => setTimeout(r, 2000)); byRtp.clear()
+    await new Promise(r => setTimeout(r, secs * 1000))
+    const stats = pacer ? { ...pacer.stats } : null
+    pacer?.destroy(); L.stop(); v.remove()
+    const rows = [...byRtp.values()].filter(e => e.recv)
+    const st = a => { a = a.filter(x => x !== undefined && !isNaN(x)); const s = [...a].sort((x, y) => x - y); return a.length ? { n: a.length, mean: a.reduce((p, x) => p + x, 0) / a.length, p50: s[s.length >> 1], p95: s[Math.floor(s.length * .95)] } : null }
+    return {
+        mode, jitterMs,
+        videoShown: st(rows.map(e => e.expect - e.recv)),
+        pacerDrawn: st(rows.map(e => e.drawn - e.recv)),
+        pacerVsVideo: st(rows.map(e => e.drawn - e.expect)),
+        pacerStats: stats,
+        desync: document.querySelector('#component_streamcomponent_pacer') ? null : undefined,
+    }
+}
+</script>

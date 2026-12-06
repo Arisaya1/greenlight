@@ -10,6 +10,7 @@ import startStallWatchdog from '../../lib/stallwatchdog'
 import UpscalerMenu from './upscalermenu'
 import FrameTimeOverlay from './frametimeoverlay'
 import { FramePacer, PacingMode } from '../../lib/framepacer'
+import { startLowLatencyInput, lowLatencyInputSupported } from '../../lib/lowlatencyinput'
 import { useSettings } from '../../context/userContext'
 import HdrMenu from './hdrmenu'
 import useVideoPipeline from './usevideopipeline'
@@ -330,6 +331,15 @@ function StreamComponent({
             pacer?.destroy()
         }
     }, [pacingMode])
+
+    // Low-latency input: send controller changes immediately (lib/lowlatencyinput.ts).
+    // It waits for the input channel to open by itself, so it can start right away.
+    React.useEffect(() => {
+        if (!settings.input_lowlatency || !lowLatencyInputSupported() || !xPlayer) return
+        const ll = startLowLatencyInput(xPlayer)
+        console.log('[lowlatencyinput] sending input on change')
+        return () => ll.stop()
+    }, [settings.input_lowlatency, xPlayer])
 
     function streamDisconnect() {
         document.getElementById('streamComponentHolder').innerHTML = ''

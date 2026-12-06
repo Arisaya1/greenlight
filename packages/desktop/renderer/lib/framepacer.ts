@@ -14,7 +14,12 @@
 // from the arrival time). metadata().rtpTimestamp carries the source clock.
 import { FrameSample, pacerProbe } from './framepacing'
 
-export type PacingMode = 'off' | 'auto' | 'smooth'
+// 'instant' is the opposite trade: lowest latency, no evening out. Each frame is drawn
+// the moment it is decoded into a desynchronized (low-latency) canvas, which skips the
+// wait for the next requestAnimationFrame and, where the platform supports it
+// (Windows, ChromeOS), the compositor. Frame times then follow the network, and a
+// frame can tear. See docs/features/low-latency.md.
+export type PacingMode = 'off' | 'auto' | 'smooth' | 'instant'
 
 interface Queued { frame: VideoFrame; rtpMs: number; arrival: number }
 
@@ -104,7 +109,7 @@ export class FramePacer {
         video.parentElement.style.position = video.parentElement.style.position || 'fixed'
         video.parentElement.appendChild(canvas)
         this.canvas = canvas
-        this.ctx = canvas.getContext('2d', { alpha: false, desynchronized: false })
+        this.ctx = canvas.getContext('2d', { alpha: false, desynchronized: mode === 'instant' })
         // keep the video playing and laid out, just not visible
         this.prevOpacity = video.style.opacity
         video.style.opacity = '0'
@@ -149,6 +154,11 @@ export class FramePacer {
             }
             if (res.done || !res.value) break
             if (this.destroyed) { res.value.close(); break }
+            if (this.mode === 'instant') {
+                const now = performance.now()
+                this.show({ frame: res.value, rtpMs: NaN, arrival: now }, now, 0)
+                continue
+            }
             this.onFrame(res.value, performance.now())
         }
     }
@@ -183,7 +193,7 @@ export class FramePacer {
         }
 
         const late = this.offsets.map(x => x.o - this.base)
-        const cfg = MODES[this.mode === 'off' ? 'auto' : this.mode]
+        const cfg = MODES[this.mode === 'smooth' ? 'smooth' : 'auto']
         const target = Math.min(percentile(late, cfg.pct) + 2, cfg.maxMs)
         if (this.delay < target) this.delay = target // one slightly longer frame, then even again
         else this.delay = Math.max(target, this.delay - CATCHUP_MS_PER_FRAME)

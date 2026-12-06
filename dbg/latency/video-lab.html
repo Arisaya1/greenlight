@@ -1,0 +1,127 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>video latency lab</title>
+<body style="margin:0;background:#000">
+<script src="video-lab-loopback.js"></script>
+<script>
+// Loopback WebRTC video (sender and receiver in this page, same clock) to split the
+// receive side into stages and compare presentation paths:
+//   video     - stock <video> element (what Greenlight shows with pacing Off)
+//   rafdraw   - decoded frames read with MediaStreamTrackProcessor, drawn on the next
+//               requestAnimationFrame (how the frame pacer presents, minus its delay)
+//   arrival   - same, but drawn the moment the frame is decoded, into a
+//               desynchronized (low-latency) canvas; no wait for rAF
+// Stages from getStats (per frame, averaged over the run):
+//   jitter buffer = jitterBufferDelay / jitterBufferEmittedCount
+//   decode        = totalDecodeTime / framesDecoded
+//   assembly      = totalAssemblyTime / framesAssembledFromMultiplePackets
+// And from frame metadata: capture -> receive -> decoded -> on screen.
+
+function pct(a, p) { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))] }
+const probe = new OffscreenCanvas(640, 40).getContext('2d', { willReadFrequently: true })
+function frameNo(src) { // read the 16-bit frame number back from the top-left squares
+    probe.drawImage(src, 0, 0, 640, 40, 0, 0, 640, 40)
+    const d = probe.getImageData(0, 0, 640, 40).data
+    let n = 0
+    for (let bit = 0; bit < 16; bit++) if (d[(20 * 640 + bit * 40 + 20) * 4] > 128) n |= 1 << bit
+    return n
+}
+const mean = a => a.reduce((s, x) => s + x, 0) / a.length
+
+async function statsOf(pc) {
+    let r = null
+    ;(await pc.getStats()).forEach(s => { if (s.type === 'inbound-rtp' && s.kind === 'video') r = s })
+    return r
+}
+
+async function run(path, { secs = 10, w = 1280, h = 720, fps = 60, jitterBufferTarget, playoutDelayHint } = {}) {
+    const L = await loopback(w, h, fps, { jitterBufferTarget, playoutDelayHint })
+    const capToRecv = [], recvToShown = [], capToShown = [], shownGap = []
+    let lastShown = 0, stopFn = () => {}
+    const record = (src, recv, shown) => {
+        const cap = sentAt[frameNo(src)]
+        if (cap && recv) capToRecv.push(recv - cap)
+        if (recv) recvToShown.push(shown - recv)
+        if (cap) capToShown.push(shown - cap)
+        if (lastShown) shownGap.push(shown - lastShown)
+        lastShown = shown
+    }
+
+    if (path === 'video') {
+        const v = document.createElement('video')
+        v.muted = true; v.autoplay = true; v.playsInline = true; v.srcObject = L.stream
+        v.style.cssText = 'width:100vw;height:100vh;object-fit:contain'
+        document.body.appendChild(v); await v.play()
+        let live = true
+        const cb = (now, m) => {
+            if (!live) return
+            // expectedDisplayTime: when the compositor expects this frame on screen
+            record(v, m.receiveTime, m.expectedDisplayTime)
+            v.requestVideoFrameCallback(cb)
+        }
+        v.requestVideoFrameCallback(cb)
+        stopFn = () => { live = false; v.remove() }
+    } else {
+        const c = document.createElement('canvas'); c.width = w; c.height = h
+        c.style.cssText = 'width:100vw;height:100vh'
+        document.body.appendChild(c)
+        const desync = path === 'arrival'
+        const ctx = c.getContext('2d', { alpha: false, desynchronized: desync })
+        window.__desyncHonored = ctx.getContextAttributes?.().desynchronized
+        const reader = new MediaStreamTrackProcessor({ track: L.track, maxBufferSize: 2 }).readable.getReader()
+        let live = true, pending = null
+        const meta = f => { const m = f.metadata ? f.metadata() : {}; return m }
+        ;(async () => {
+            while (live) {
+                const { value: f, done } = await reader.read().catch(() => ({ done: true }))
+                if (done || !f) break
+                const m = meta(f)
+                if (desync) {
+                    const t = performance.now()
+                    ctx.drawImage(f, 0, 0) // present now
+                    record(f, t, performance.now())
+                    f.close()
+                } else {
+                    if (pending) pending.f.close() // newer frame replaces an undrawn one (stock behaviour)
+                    pending = { f, m, t: performance.now() }
+                }
+            }
+        })()
+        if (!desync) {
+            const tick = t => {
+                if (!live) return
+                if (pending) {
+                    ctx.drawImage(pending.f, 0, 0)
+                    // drawn at rAF; it reaches the screen with this frame's commit
+                    record(pending.f, pending.t, performance.now())
+                    pending.f.close(); pending = null
+                }
+                requestAnimationFrame(tick)
+            }
+            requestAnimationFrame(tick)
+        }
+        stopFn = () => { live = false; reader.cancel().catch(() => {}); c.remove() }
+    }
+
+    await new Promise(r => setTimeout(r, 1500)) // warm-up: encoder ramp, first keyframe
+    const s0 = await statsOf(L.b)
+    capToRecv.length = recvToShown.length = capToShown.length = shownGap.length = 0
+    await new Promise(r => setTimeout(r, secs * 1000))
+    const s1 = await statsOf(L.b)
+    stopFn(); L.stop()
+    const d = k => (s1[k] || 0) - (s0[k] || 0)
+    const sum = a => a.length ? { mean: mean(a), p50: pct(a, .5), p95: pct(a, .95) } : null
+    return {
+        path, jitterBufferTarget, playoutDelayHint, codec: s1.decoderImplementation,
+        decodedFps: d('framesDecoded') / secs, shownFps: shownGap.length / secs,
+        jitterBufferMs: d('jitterBufferEmittedCount') ? d('jitterBufferDelay') / d('jitterBufferEmittedCount') * 1000 : null,
+        decodeMs: d('framesDecoded') ? d('totalDecodeTime') / d('framesDecoded') * 1000 : null,
+        assemblyMs: d('framesAssembledFromMultiplePackets') ? d('totalAssemblyTime') / d('framesAssembledFromMultiplePackets') * 1000 : null,
+        processingMs: d('framesDecoded') && s1.totalProcessingDelay !== undefined ? d('totalProcessingDelay') / d('framesDecoded') * 1000 : null,
+        capToRecv: sum(capToRecv), recvToShown: sum(recvToShown), capToShown: sum(capToShown),
+        dropped: d('framesDropped'), desyncHonored: window.__desyncHonored,
+    }
+}
+window.run = run
+</script>
+</body>

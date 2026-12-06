@@ -35,6 +35,9 @@ export const defaultSettings = {
         n: 'Nexus',
     },
     input_newgamepad: false,
+    // Send controller input the moment it changes instead of on the player's 16 ms timers
+    // (see lib/lowlatencyinput.ts). Off = stock xbox-xcloud-player behaviour.
+    input_lowlatency: false,
     app_lowresolution: false,
 
     video_enabled: true,
