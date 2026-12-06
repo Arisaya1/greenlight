@@ -68,6 +68,15 @@ export default (windowName: string, options: BrowserWindowConstructorOptions): B
 
     state = ensureVisibleOnSomeDisplay(restore())
 
+    // Blink features are one comma-separated list per window, and it replaces the
+    // --enable-blink-features command-line switch for that window's renderer. So every
+    // feature the window needs has to be merged into this one list.
+    // CanvasHDR: lets the stream canvas output extended-range (HDR) pixels
+    const blinkFeatures = ['CanvasHDR']
+    for (const f of (options.webPreferences?.enableBlinkFeatures || '').split(',')) {
+        if (f.trim() && !blinkFeatures.includes(f.trim())) blinkFeatures.push(f.trim())
+    }
+
     const browserOptions: BrowserWindowConstructorOptions = {
         ...options,
         ...state,
@@ -76,11 +85,10 @@ export default (windowName: string, options: BrowserWindowConstructorOptions): B
             // contextIsolation: false,
             nodeIntegration: false,
             contextIsolation: true,
-            // CanvasHDR: lets the stream canvas output extended-range (HDR) pixels
-            enableBlinkFeatures: 'CanvasHDR',
             sandbox: false,
             preload: path.join(__dirname, 'preload.js'),
             ...options.webPreferences,
+            enableBlinkFeatures: blinkFeatures.join(','),
         },
         autoHideMenuBar: true,
     }

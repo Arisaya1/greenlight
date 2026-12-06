@@ -40,7 +40,7 @@ What is left (network, the console's frame tick, encode/decode, the panel) is th
 
 - Reads `navigator.getGamepads()` on a 1 ms interval. Chromium clamps it to ~4 ms, which is about the rate of its own gamepad backend.
 - On any change it queues the state and **sends a packet straight away**, built by the channel's own `_createInputPacket()`, so the wire format is unchanged. At most one packet every 2 ms.
-- Also listens for `gamepadrawinputchanged`, the Gamepad Event-Driven Input API (Chromium DevTrial since M147). With the setting on, the main process passes `--enable-blink-features=GamepadRawInputChangeEvent` at startup.
+- Also listens for `gamepadrawinputchanged`, the Gamepad Event-Driven Input API (Chromium DevTrial since M147). With the setting on, the main process adds `GamepadRawInputChangeEvent` to the main window's `enableBlinkFeatures` when it creates the window. It has to go there: that per-window list (which already holds `CanvasHDR`) replaces an `--enable-blink-features` command-line switch, so a switch alone never reaches the page.
 - In legacy mode it merges the keyboard mapping exactly like the player does, and it reacts to `keydown`/`keyup` right away.
 - The player's own 16 ms loop keeps running untouched, as the steady keep-alive.
 
