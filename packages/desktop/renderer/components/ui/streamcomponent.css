@@ -85,6 +85,21 @@ div#component_streamcomponent_gamebar {
 
 div#component_streamcomponent_gamebar.hidden {
     opacity: 0;
+    /* Invisible bar must not catch clicks (e.g. the volume slider) */
+    pointer-events: none;
+}
+
+div#component_streamcomponent_mkbhint {
+    z-index: 99;
+    position: fixed;
+    top: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 8px 14px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.7);
+    font-size: 13px;
+    pointer-events: none;
 }
 
 div#component_streamcomponent_gamebar div#component_streamcomponent_gamebar_menu {

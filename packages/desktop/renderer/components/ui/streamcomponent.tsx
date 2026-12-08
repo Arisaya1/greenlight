@@ -14,6 +14,7 @@ import { startLowLatencyInput, lowLatencyInputSupported } from '../../lib/lowlat
 import { useSettings } from '../../context/userContext'
 import HdrMenu from './hdrmenu'
 import useVideoPipeline from './usevideopipeline'
+import useMkbToggle from './usemkbtoggle'
 import { useTranslation } from 'react-i18next'
 
 interface StreamComponentProps {
@@ -45,6 +46,26 @@ function StreamComponent({
     const [hdrOpen, setHdrOpen] = React.useState(false)
     const pipeline = useVideoPipeline()
     const [waitingSeconds, setWaitingSeconds] = React.useState(0)
+
+    // Mouse & keyboard: F9 releases / re-captures. While captured the stream bar stays
+    // hidden, so moving the mouse doesn't bring it up over the game.
+    const mkb = useMkbToggle(xPlayer, settings.input_mousekeyboard === true)
+    const mkbCapturedRef = React.useRef(mkb.captured)
+    mkbCapturedRef.current = mkb.captured
+    const [mkbHint, setMkbHint] = React.useState<string | null>(null)
+    React.useEffect(() => {
+        if (settings.input_mousekeyboard !== true) return
+        if (mkb.captured) {
+            setMkbHint('Keyboard & mouse captured. Press F9 to release.')
+        } else if (mkb.paused) {
+            setMkbHint('Keyboard & mouse released. Press F9 to capture again.')
+        } else {
+            setMkbHint(null)
+            return
+        }
+        const timer = setTimeout(() => setMkbHint(null), 3000)
+        return () => clearTimeout(timer)
+    }, [mkb.captured, mkb.paused])
 
 
 
@@ -251,7 +272,8 @@ function StreamComponent({
                 return
             }
 
-            if ((Date.now() - lastMovement) >= 2000) {
+            // Pointer locked to the stream: the mouse is driving the game, keep the bar away
+            if (mkbCapturedRef.current || (Date.now() - lastMovement) >= 2000) {
                 if (!gamebarElement.className.includes('hidden')) {
                     gamebarElement.className = 'hidden'
                 }
@@ -490,6 +512,8 @@ function StreamComponent({
                         </div>
                     </div>
                 </div>
+
+                { mkbHint !== null ? <div id="component_streamcomponent_mkbhint">{mkbHint}</div> : null }
 
                 <UpscalerMenu open={upscalerOpen} onClose={() => setUpscalerOpen(false)} pipeline={pipeline} />
                 <HdrMenu open={hdrOpen} onClose={() => setHdrOpen(false)} pipeline={pipeline} />
