@@ -22,6 +22,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="2.5.1" date="2026-12-08">
+     <description>
+        <ul>
+          <li>Optional low-latency input: controller changes are sent the moment they happen instead of on a 16 ms timer</li>
+          <li>"Instant" frame pacing mode: draw each frame as soon as it is decoded</li>
+          <li>F9 toggles mouse and keyboard capture while streaming</li>
+        </ul>
+     </description>
+    </release>
     <release version="2.5.0" date="2026-12-02">
      <description>
         <ul>

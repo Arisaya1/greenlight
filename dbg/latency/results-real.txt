@@ -1,0 +1,16 @@
+
+## real xbox-xcloud-player 0.2.11, idle main thread (600 changes)
+config                 | mean  | p50   | p95   | p99   | max   | lost | packets/s
+-----------------------|-------|-------|-------|-------|-------|------|----------
+legacy                 |   8.5 |   8.6 |  15.5 |  16.5 |  18.4 |   57 | 63
+legacy+lowlatency      |   2.4 |   2.2 |   4.3 |   5.6 |  10.0 |    1 | 84
+newdriver              |  17.4 |  17.7 |  28.3 |  30.9 |  34.8 |   56 | 62
+newdriver+lowlatency   |   2.7 |   2.7 |   4.6 |   6.3 |  18.8 |    0 | 76
+
+## real xbox-xcloud-player 0.2.11, busy main thread (avg 4 ms task every 20 ms) (600 changes)
+config                 | mean  | p50   | p95   | p99   | max   | lost | packets/s
+-----------------------|-------|-------|-------|-------|-------|------|----------
+legacy                 |   9.4 |   8.3 |  16.4 |  20.1 | 399.1 |   73 | 62
+legacy+lowlatency      |   2.6 |   2.3 |   5.8 |   7.9 |  11.6 |    1 | 87
+newdriver              |  17.7 |  18.0 |  29.3 |  32.5 |  37.8 |   56 | 59
+newdriver+lowlatency   |   2.9 |   2.6 |   6.5 |   8.6 |  13.9 |    0 | 71

@@ -102,8 +102,9 @@ function SettingsVideo() {
                             <option value='off'>{t('settings.videoAudio.pacingOff', 'Off')}</option>
                             <option value='auto'>{t('settings.videoAudio.pacingAuto', 'Auto')}</option>
                             <option value='smooth'>{t('settings.videoAudio.pacingSmooth', 'Smooth')}</option>
+                            <option value='instant'>{t('settings.videoAudio.pacingInstant', 'Instant (lowest latency, experimental)')}</option>
                         </select><br />
-                        <small>{t('settings.videoAudio.pacingDescription', 'Off: frames are shown the moment they arrive, so network jitter makes frame times uneven and frames that arrive close together get skipped. Auto and Smooth show frames on the console\'s own clock, evenly spaced, held back just enough to cover late frames. Auto: about 10 ms of added latency, an occasional held frame on jittery networks. Smooth: about 25 ms, for jittery Wi-Fi. Also switchable for the current stream from the Frame times overlay (stopwatch on the stream bar).')}</small>
+                        <small>{t('settings.videoAudio.pacingDescription', 'Off: frames are shown the moment they arrive, so network jitter makes frame times uneven and frames that arrive close together get skipped. Auto and Smooth show frames on the console\'s own clock, evenly spaced, held back just enough to cover late frames. Auto: about 10 ms of added latency, an occasional held frame on jittery networks. Smooth: about 25 ms, for jittery Wi-Fi. Instant: the opposite, each frame is drawn the moment it is decoded on a low-latency canvas (can tear, frame times follow the network). Also switchable for the current stream from the Frame times overlay (stopwatch on the stream bar).')}</small>
                     </p>
 
                     { isLinux && (

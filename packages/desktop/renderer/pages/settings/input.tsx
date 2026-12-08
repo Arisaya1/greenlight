@@ -130,6 +130,13 @@ function SettingsInput() {
         })
     }
 
+    function setLowLatencyInput(){
+        setSettings({
+            ...settings,
+            input_lowlatency: (! settings.input_lowlatency),
+        })
+    }
+
     function setKeyConfig(button:string, event) {
         let ckeys = controllerKeys
         if(ckeys === undefined) {
@@ -192,6 +199,14 @@ function SettingsInput() {
                             <input type='checkbox' onChange={ setLegacyInput } checked={!settings.input_newgamepad} />&nbsp; ({ !settings.input_newgamepad ? t('settings.input.enabledLabel') : t('settings.input.disabledLabel')})
                         </label><br />
                         <small>{t('settings.input.enableLegacyDescription')}</small>
+                    </p>
+
+                    <p>
+                        <label>{t('settings.input.lowLatency', 'Low-latency input')}</label>
+                        <label style={{ minWidth: 0 }}>
+                            <input type='checkbox' onChange={ setLowLatencyInput } checked={settings.input_lowlatency || false} />&nbsp; ({ settings.input_lowlatency ? t('settings.input.enabledLabel') : t('settings.input.disabledLabel')})
+                        </label><br />
+                        <small>{t('settings.input.lowLatencyDescription', 'Sends controller input the moment it changes instead of on a fixed 16 ms timer: about 6-16 ms less input delay on average, and short button taps are no longer missed. Takes effect on the next stream (restart once to also use Chromium\'s gamepad input events).')}</small>
                     </p>
                 </Card>
 

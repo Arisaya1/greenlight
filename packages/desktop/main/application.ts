@@ -272,10 +272,18 @@ export default class Application {
             windowOptions.fullscreen = true
         }
 
+        // Low-latency input: let the renderer get a 'gamepadrawinputchanged' event per
+        // controller change (Chromium DevTrial since M147) instead of only polling.
+        // This has to be a window option: the window's own blink-feature list
+        // (CanvasHDR) replaces an --enable-blink-features command-line switch.
+        const settings = { ...defaultSettings, ...((this._store as any).get('settings', {}) as object) }
+        const blinkFeatures = settings.input_lowlatency === true ? 'GamepadRawInputChangeEvent' : undefined
+
         this._mainWindow = createWindow('main', {
             width: 1280,
             height: 800,
             ...windowOptions,
+            webPreferences: { enableBlinkFeatures: blinkFeatures },
         })
 
         this._mainWindow.on('show', () => {

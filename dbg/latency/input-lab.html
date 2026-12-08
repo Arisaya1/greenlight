@@ -1,0 +1,223 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>input latency lab</title>
+<script>
+// Measures: gamepad state change (as the browser sees it) -> input packet delivered
+// over a WebRTC data channel, for several client-side input pipelines.
+// Two RTCPeerConnections in this page form a loopback link, so both ends share
+// performance.now() and the network adds ~0 ms: everything measured is the client.
+
+// ---- mock gamepad -----------------------------------------------------------
+// A schedule of state changes. navigator.getGamepads() returns the state at
+// performance.now(), as Chromium's gamepad backend would after its own poll.
+let schedule = []           // schedule[i] = time change i becomes visible
+function makeSchedule(n, meanGapMs, start) {
+    schedule = []
+    let t = start
+    for (let i = 0; i < n; i++) {
+        t += 4 + -Math.log(1 - Math.random()) * meanGapMs // exponential gaps, >= 4 ms
+        schedule.push(t)
+    }
+}
+function stateAt(now) { // index of the latest change visible at `now` (binary search)
+    let lo = 0, hi = schedule.length
+    while (lo < hi) { const m = (lo + hi) >> 1; if (schedule[m] <= now) lo = m + 1; else hi = m }
+    return lo // 0 = no change yet; k = change k-1 is the latest
+}
+function getPad() {
+    const s = stateAt(performance.now())
+    return { seq: s, A: s & 1, LX: (s % 200) / 100 - 1 }
+}
+
+// ---- busy main thread (like the real app: React, stats, upscaler setup) ------
+let busy = null
+function startBusy(everyMs, taskMs) {
+    if (!everyMs) return
+    busy = setInterval(() => { const e = performance.now() + taskMs * Math.random() * 2; while (performance.now() < e); }, everyMs)
+}
+
+// ---- loopback data channel --------------------------------------------------
+async function loopback() {
+    const a = new RTCPeerConnection(), b = new RTCPeerConnection()
+    a.onicecandidate = e => e.candidate && b.addIceCandidate(e.candidate)
+    b.onicecandidate = e => e.candidate && a.addIceCandidate(e.candidate)
+    const ch = a.createDataChannel('input', { ordered: true, protocol: '1.0' }) // same as xbox-xcloud-player
+    const got = new Promise(r => b.ondatachannel = e => r(e.channel))
+    await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription)
+    await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription)
+    const rx = await got
+    rx.binaryType = 'arraybuffer'
+    if (ch.readyState !== 'open') await new Promise(r => ch.onopen = r)
+    if (rx.readyState !== 'open') await new Promise(r => rx.onopen = r)
+    return { a, b, ch, rx }
+}
+
+// one packet = list of seq numbers (states) it carries; padded to ~real input packet size
+function encode(seqs) {
+    const buf = new ArrayBuffer(Math.max(64, 4 + seqs.length * 28))
+    const v = new DataView(buf); v.setUint32(0, seqs.length)
+    seqs.forEach((s, i) => v.setUint32(4 + i * 28, s))
+    return buf
+}
+function decodeAll(buf) {
+    const v = new DataView(buf), n = v.getUint32(0), out = []
+    for (let i = 0; i < n; i++) out.push(v.getUint32(4 + i * 28))
+    return out
+}
+
+// ---- strategies ---------------------------------------------------------------
+// Each returns a stop() function. `send(seqs)` pushes a packet.
+const strategies = {
+    // xbox-xcloud-player 0.2.11 as shipped: Driver/Gamepad.run() polls with
+    // setTimeout(1000/60) and queues every state; Channel/Input.start() sends the
+    // queue on its own setInterval(16). Two unsynchronized ~16 ms clocks.
+    newdriver(send) {
+        let q = [], stop = false
+        const poll = () => { if (stop) return; q.push(getPad().seq); setTimeout(poll, 1000 / 60) }
+        poll()
+        const iv = setInterval(() => { if (q.length) send(q.splice(0, 29)) }, 16)
+        return () => { stop = true; clearInterval(iv) }
+    },
+    // xbox-xcloud-player default (input_legacykeyboard: true, Greenlight's default when
+    // "new gamepad driver" is off): one setInterval(16) both polls and sends.
+    legacy(send) {
+        const iv = setInterval(() => send([getPad().seq]), 16)
+        return () => clearInterval(iv)
+    },
+    // stock, but the poll is aligned to rendering (rAF) - a common "fix" that doesn't help
+    raf(send) {
+        let q = [], stop = false
+        const poll = () => { if (stop) return; q.push(getPad().seq); requestAnimationFrame(poll) }
+        requestAnimationFrame(poll)
+        const iv = setInterval(() => { if (q.length) send(q.splice(0, 29)) }, 16)
+        return () => { stop = true; clearInterval(iv) }
+    },
+    // poll fast, send the moment the state changes, plus a 16 ms keep-alive
+    // so the console still gets a steady stream (same packets/s when idle).
+    onchange(send) {
+        let last = -1, lastSend = 0
+        const iv = setInterval(() => {
+            const s = getPad().seq, now = performance.now()
+            if (s !== last || now - lastSend >= 16) { last = s; lastSend = now; send([s]) }
+        }, 1) // Chromium clamps nested intervals to ~1-4 ms
+        return () => clearInterval(iv)
+    },
+    // same, but the poll loop runs on a MessageChannel ping-pong between frames
+    // (not clamped). Upper bound of what polling can do; costs a CPU core.
+    spin(send) {
+        let last = -1, lastSend = 0, stop = false
+        const mc = new MessageChannel()
+        mc.port1.onmessage = () => {
+            if (stop) return
+            const s = getPad().seq, now = performance.now()
+            if (s !== last || now - lastSend >= 16) { last = s; lastSend = now; send([s]) }
+            mc.port2.postMessage(0)
+        }
+        mc.port2.postMessage(0)
+        return () => { stop = true }
+    },
+    // Gamepad Event-Driven Input API (window 'gamepadrawinputchanged', Chromium
+    // DevTrial from M147, --enable-blink-features=GamepadRawInputChangeEvent):
+    // the browser posts a task per change. Simulated here by a task at the change time.
+    event(send) {
+        let stop = false, i = stateAt(performance.now()), lastSend = 0
+        const arm = () => {
+            if (stop || i >= schedule.length) return
+            const at = schedule[i]
+            setTimeout(() => { // fires when the change becomes visible, like the event
+                if (stop) return
+                i = stateAt(performance.now()); lastSend = performance.now(); send([i]); arm()
+            }, Math.max(0, at - performance.now()))
+        }
+        arm()
+        const iv = setInterval(() => { if (performance.now() - lastSend >= 16) { lastSend = performance.now(); send([getPad().seq]) } }, 16)
+        return () => { stop = true; clearInterval(iv) }
+    },
+}
+
+function pct(a, p) { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))] }
+
+async function run(name, { changes = 400, meanGapMs = 40, busyEveryMs = 0, busyTaskMs = 0 } = {}) {
+    const link = await loopback()
+    const lat = []; let maxSeen = 0, packets = 0; const seen = new Set()
+    link.rx.onmessage = e => {
+        packets++
+        const now = performance.now(), all = decodeAll(e.data), m = Math.max(...all)
+        all.forEach(x => seen.add(x))
+        // every change newer than what we had is now known to the server
+        for (let k = maxSeen + 1; k <= m; k++) lat.push(now - schedule[k - 1])
+        if (m > maxSeen) maxSeen = m
+    }
+    const start = performance.now() + 50
+    makeSchedule(changes, meanGapMs, start)
+    startBusy(busyEveryMs, busyTaskMs)
+    const stop = strategies[name](buf => link.ch.send(encode(buf)))
+    const end = schedule[schedule.length - 1] + 200
+    await new Promise(r => setTimeout(r, end - performance.now()))
+    stop(); clearInterval(busy)
+    const secs = (end - start) / 1000
+    link.a.close(); link.b.close()
+    return {
+        name, n: lat.length,
+        // states the server never saw at all (e.g. a tap shorter than the poll period)
+        lost: schedule.filter((_, k) => !seen.has(k + 1)).length,
+        mean: lat.reduce((s, x) => s + x, 0) / lat.length,
+        p50: pct(lat, 0.5), p95: pct(lat, 0.95), p99: pct(lat, 0.99), max: Math.max(...lat),
+        pps: packets / secs,
+    }
+}
+window.run = run
+
+// ---- the real library ---------------------------------------------------------
+// real-player.bundle.js (build-real.mjs) = xbox-xcloud-player 0.2.11's own
+// Channel/Input + Driver/Gamepad + Driver/Keyboard, plus renderer/lib/lowlatencyinput.ts.
+// The mock pad carries the change number in LeftThumbX, which the real packet
+// encoder writes as an int16, so the receiver can tell which state each packet has.
+function realPad() {
+    const s = stateAt(performance.now())
+    const buttons = Array.from({ length: 17 }, (_, i) => ({ value: i === 0 ? (s & 1) : 0, pressed: i === 0 && !!(s & 1) }))
+    return { index: 0, connected: true, buttons, axes: [((s % 30000) + 0.5) / 32767, 0, 0, 0] }
+}
+function parseReal(buf) { // -> change numbers in the packet's gamepad frames
+    const v = new DataView(buf), type = v.getUint16(0, true); let o = 14
+    if (type & 1) o += 1 + 28 * v.getUint8(o)
+    if (!(type & 2)) return []
+    const n = v.getUint8(o); o++
+    const out = []
+    for (let i = 0; i < n; i++, o += 23) out.push(v.getInt16(o + 3, true))
+    return out
+}
+async function runReal(mode, { lowLatency = false, changes = 400, meanGapMs = 40, busyEveryMs = 0, busyTaskMs = 0 } = {}) {
+    if (!window.makeRealPlayer) await new Promise((r, e) => { const sc = document.createElement('script'); sc.src = 'real-player.bundle.js'; sc.onload = r; sc.onerror = e; document.head.appendChild(sc) })
+    navigator.getGamepads = () => [realPad(), null, null, null]
+    const link = await loopback()
+    const lat = []; let maxSeen = 0, packets = 0; const seen = new Set()
+    link.rx.onmessage = e => {
+        packets++
+        const now = performance.now(), all = parseReal(e.data)
+        if (!all.length) return
+        all.forEach(x => seen.add(x))
+        const m = Math.max(...all)
+        for (let k = maxSeen + 1; k <= m; k++) lat.push(now - schedule[k - 1])
+        if (m > maxSeen) maxSeen = m
+    }
+    const start = performance.now() + 50
+    makeSchedule(changes, meanGapMs, start)
+    startBusy(busyEveryMs, busyTaskMs)
+    const player = window.makeRealPlayer(link.ch, mode === 'legacy')
+    const ll = lowLatency ? window.startLowLatencyInput(player.client) : null
+    const end = schedule[schedule.length - 1] + 200
+    await new Promise(r => setTimeout(r, end - performance.now()))
+    ll?.stop(); player.stop(); clearInterval(busy)
+    const secs = (end - start) / 1000
+    link.a.close(); link.b.close()
+    return {
+        name: mode + (lowLatency ? '+lowlatency' : ''), n: lat.length,
+        lost: schedule.filter((_, k) => !seen.has(k + 1)).length,
+        mean: lat.reduce((s, x) => s + x, 0) / lat.length,
+        p50: pct(lat, 0.5), p95: pct(lat, 0.95), p99: pct(lat, 0.99), max: Math.max(...lat),
+        pps: packets / secs, flushes: ll?.stats.flushes,
+    }
+}
+window.runReal = runReal
+</script>

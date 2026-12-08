@@ -1,0 +1,16 @@
+## 720p60 loopback, sender jitter 0-0 ms
+mode     | <video> recv→display p50/p95 | pacer recv→drawn p50/p95 | drawn − <video> display (mean) | pacer delay / shifts
+off      |  16.1 /  26.4                |     - /     -            |     -                          | -
+auto     |  32.0 /  42.1                |  34.2 /  44.0            |   2.7                          | -3.5 / 24
+smooth   |  34.2 /  42.5                |  38.8 /  69.8            |   9.8                          | -10.0 / 0
+instant  |  32.6 /  43.2                |   9.6 /  17.3            | -23.4                          | 0.0 / 0
+
+## 720p60 loopback, sender jitter 0-20 ms
+mode     | <video> recv→display p50/p95 | pacer recv→drawn p50/p95 | drawn − <video> display (mean) | pacer delay / shifts
+off      |  16.9 /  27.8                |     - /     -            |     -                          | -
+auto     |  32.6 /  44.3                |  42.4 /  54.0            |   7.7                          | 15.6 / 26
+smooth   |  32.9 /  45.6                |  50.4 /  67.8            |  17.8                          | 13.8 / 2
+instant  |  33.7 /  44.0                |  13.7 /  21.4            | -20.3                          | 0.0 / 0
+
+(The hidden <video> slows to ~32 ms while a pacer also reads the track: CPU contention in this
+container. Compare pacer rows against the `off` row, which has no pacer.)
