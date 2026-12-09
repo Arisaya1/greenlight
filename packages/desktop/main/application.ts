@@ -1,4 +1,4 @@
-import { app as ElectronApp, BrowserWindow, dialog } from 'electron'
+import { app as ElectronApp, BrowserWindow, dialog, ipcMain } from 'electron'
 import serve from 'electron-serve'
 import Store from 'electron-store'
 import Debug from 'debug'
@@ -16,6 +16,14 @@ import fs from 'node:fs'
 import nodePath from 'node:path'
 
 import i18n from 'i18next';
+
+// What the renderer needs to know about the window system to pick native or pseudo-HDR.
+export interface DisplayInfo {
+    platform: string
+    session: 'gamescope' | 'wayland' | 'x11' | 'other'
+    // Set when this window can't be shown in HDR at all, whatever the canvas draws.
+    nativeHdrBlocker: string | null
+}
 
 interface startupFlags {
     fullscreen:boolean;
@@ -36,6 +44,11 @@ export default class Application {
     private _isMac:boolean = (process.platform === 'darwin')
     private _isWindows:boolean = (process.platform === 'win32')
     private _isQuitting:boolean = false
+
+    // --enable-features is one switch: a second appendSwitch replaces the first value
+    // instead of adding to it, so every feature goes into this list and is set once.
+    private _enableFeatures: string[] = []
+    public _displayInfo: DisplayInfo = { platform: process.platform, session: 'other', nativeHdrBlocker: null }
 
     public _mainWindow
     public _ipc:Ipc
@@ -68,8 +81,13 @@ export default class Application {
         // decoder that falls behind on a big frame shows up as 30-70 ms stalls.
         if (process.platform === 'linux' && savedSettings.video_vaapi === true) {
             console.log(__filename+'[constructor()] VA-API hardware video decoding enabled by settings')
-            ElectronApp.commandLine.appendSwitch('enable-features', 'AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder')
+            this._enableFeatures.push('AcceleratedVideoDecodeLinuxGL', 'AcceleratedVideoDecodeLinuxZeroCopyGL', 'VaapiVideoDecoder')
         }
+        this.applyEnableFeatures()
+
+        // The renderer asks for this synchronously when it decides between native and
+        // pseudo-HDR (lib/hdr/hdr.ts).
+        ipcMain.on('greenlight-display-info', (event) => { event.returnValue = this._displayInfo })
 
         this.readStartupFlags()
         this.loadApplicationDefaults()
@@ -95,10 +113,28 @@ export default class Application {
         this._startupFlags.autoStream = ''
     }
 
+    // Sets --enable-features once, keeping anything already on the command line (the
+    // Flatpak launcher passes its own).
+    applyEnableFeatures(){
+        const existing = (ElectronApp.commandLine.getSwitchValue('enable-features') || '').split(',')
+        const all = [...existing, ...this._enableFeatures].map(f => f.trim()).filter(f => f !== '')
+        const unique = all.filter((f, i) => all.indexOf(f) === i)
+        if(unique.length > 0){
+            ElectronApp.commandLine.appendSwitch('enable-features', unique.join(','))
+            console.log(__filename+'[applyEnableFeatures()] enable-features='+unique.join(','))
+        }
+    }
+
     // Real HDR on Linux needs Chromium to talk to the compositor over Wayland with the
-    // wp_color_management_v1 protocol (KDE Plasma 6, ...). Over X11/Xwayland, which is
-    // what Steam Deck Game Mode gives apps, there is no HDR path, so the renderer falls
-    // back to pseudo-HDR. Opt-in via settings (video_hdr_wayland) or --native-hdr.
+    // wp_color_management_v1 protocol (KDE Plasma 6, ...). Chromium turns that on by
+    // default since M141; we only make sure it is on and that the window is on Wayland.
+    //
+    // Steam Game Mode (gamescope) is different: games like Cyberpunk get HDR there by
+    // presenting an HDR10 Vulkan swapchain, which gamescope's WSI layer accepts. Chromium
+    // composites its own window and never creates such a swapchain, and gamescope offers
+    // no colour-management protocol to Wayland clients, so a Chromium window can't switch
+    // gamescope to HDR. The renderer is told so and uses pseudo-HDR instead of writing
+    // HDR values that gamescope would just clip.
     configureLinuxHdr(){
         if(process.platform !== 'linux') return
 
@@ -117,21 +153,36 @@ export default class Application {
         const runtimeDir = process.env.XDG_RUNTIME_DIR
         const socket = display ? (nodePath.isAbsolute(display) ? display : (runtimeDir ? nodePath.join(runtimeDir, display) : '')) : ''
         const haveWayland = socket !== '' && fs.existsSync(socket)
+        const gamescope = (process.env.GAMESCOPE_WAYLAND_DISPLAY || '') !== '' || (process.env.XDG_CURRENT_DESKTOP || '').toLowerCase() === 'gamescope'
+
+        // The backend Chromium will use. The Flatpak launcher passes --ozone-platform;
+        // without it Electron 38+ picks Wayland on its own when a Wayland socket exists.
+        const ozone = (ElectronApp.commandLine.getSwitchValue('ozone-platform') || '').toLowerCase()
+        const hint = (ElectronApp.commandLine.getSwitchValue('ozone-platform-hint') || '').toLowerCase()
+        let session: DisplayInfo['session']
+        if(gamescope) session = 'gamescope'
+        else if(ozone === 'wayland' || ozone === 'x11') session = ozone
+        else if(hint === 'x11') session = 'x11'
+        else session = haveWayland ? 'wayland' : 'x11'
+
+        let blocker: string | null = null
+        if(session === 'gamescope'){
+            blocker = 'Steam Game Mode: gamescope only switches to HDR for apps that present an HDR10 Vulkan swapchain, the way Proton games do. '
+                + 'Chromium (and so Greenlight) can\'t, so the screen stays SDR. Using pseudo-HDR. For real HDR, use Desktop Mode (KDE Plasma) with HDR on.'
+        } else if(session === 'x11'){
+            blocker = haveWayland
+                ? 'Greenlight is running on X11, which has no HDR. Turn on "Native HDR on Linux (Wayland)" below and restart Greenlight.'
+                : 'No Wayland session: X11 has no HDR, so the screen stays SDR. Use a Wayland desktop with HDR (KDE Plasma 6).'
+        }
+        this._displayInfo = { platform: process.platform, session, nativeHdrBlocker: blocker }
+        console.log(__filename+'[configureLinuxHdr()] display session='+session+' ozone='+(ozone || hint || 'auto')+' wayland='+haveWayland+' nativeHdrWanted='+wanted)
 
         // Electron picks the ozone platform (X11/Wayland) before this code runs, so an
         // appended --ozone-platform only reaches child processes and splits the browser
         // and GPU process across display servers (no window). The Flatpak launcher
         // (run.sh) chooses the platform instead; elsewhere Electron's auto pick applies.
-        if(process.env.FLATPAK_ID !== undefined){
-            console.log(__filename+'[configureLinuxHdr()] Flatpak: display backend chosen by the launcher (native HDR wanted: '+wanted+')')
-            return
-        }
-
-        if(wanted && haveWayland){
-            console.log(__filename+'[configureLinuxHdr()] Native HDR: enabling Wayland color management ('+socket+')')
-            ElectronApp.commandLine.appendSwitch('enable-features', 'WaylandWpColorManagerV1')
-        } else if(wanted){
-            console.log(__filename+'[configureLinuxHdr()] Native HDR requested but no Wayland socket found; staying on X11 (pseudo-HDR still works)')
+        if(session === 'wayland'){
+            this._enableFeatures.push('WaylandWpColorManagerV1')
         }
     }
 
