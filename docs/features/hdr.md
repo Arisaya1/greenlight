@@ -52,7 +52,19 @@ If the driver refuses the float buffer, the pipeline notices, logs it, and stays
 
 The Flatpak manifest now grants `--socket=wayland` for this. To keep everyone else exactly where they were, the Flatpak launcher (`run.sh`) passes `--ozone-platform=x11` unless the option is on (and never in Game Mode, where `XDG_CURRENT_DESKTOP=gamescope`). This has to happen in the launcher: Electron picks the display backend before the app's JavaScript runs, so `app.commandLine.appendSwitch('ozone-platform', …)` only reaches the child processes. The browser process then lands on Wayland while the GPU process uses X11, and no window appears. That's also why the manifest uses `--socket=x11` rather than `--socket=fallback-x11`: next to a Wayland socket, `fallback-x11` withholds X11 on Wayland sessions, which would leave the forced X11 backend with no display.
 
-**Steam Deck Game Mode:** gamescope runs apps through Xwayland. There's no HDR path for a Chromium app there, so Auto uses pseudo-HDR. That works well on the OLED Deck.
+**Steam Game Mode (gamescope, Bazzite handhelds, Steam Deck):** there is no real HDR for Greenlight here, and the app now says so instead of pretending. Games like Cyberpunk get HDR in Game Mode (and the "HDR" badge on Steam's brightness slider) by presenting an **HDR10 Vulkan swapchain** (`VK_COLOR_SPACE_HDR10_ST2084_EXT`), which gamescope's WSI layer accepts; Proton/DXVK does this for Windows games. Chromium, and so Electron, composites its own window and never creates an HDR swapchain on Linux, and gamescope doesn't offer the `wp_color_management_v1` protocol to Wayland clients. So a Chromium window can't switch gamescope into HDR.
+
+Before this change, Native mode in Game Mode still wrote HDR values into the canvas, and gamescope clipped them to SDR white. That's why **Paper white** and **Windows SDR white** seemed to work (they scale the whole picture, so it got darker or brighter) while **Display peak** did nothing (it only acts above SDR white, which was being clipped). Now:
+
+- The main process detects the window system (`configureLinuxHdr()` in `main/application.ts`: gamescope via `GAMESCOPE_WAYLAND_DISPLAY` / `XDG_CURRENT_DESKTOP=gamescope`, otherwise the ozone platform) and hands the renderer a reason when the window can't be HDR (`Greenlight.getDisplayInfo()`).
+- With that reason set (Game Mode, or X11), Auto **and** forced Native use pseudo-HDR, and the panel shows why. The native-only sliders are hidden there because they can't change anything.
+- The "Native HDR on Linux (Wayland)" checkbox says it has no effect in Game Mode, and shows whether the app is on Wayland or X11.
+
+For real HDR on a Bazzite handheld, switch to Desktop Mode, turn HDR on in KDE's Display Configuration, enable the Wayland checkbox, restart Greenlight and use Auto.
+
+**Display peak** now shows whether it's limiting anything ("not limiting" when the brightest highlight, Highlight peak × Paper white, is below 75% of it), and **Use full display peak** sets Highlight peak so the brightest highlight lands exactly on the display peak, like the peak-brightness setting in a game's HDR menu.
+
+**Feature switches:** `--enable-features` is a single Chromium switch, and a second `appendSwitch('enable-features', …)` replaces the first. The VA-API option used to wipe out the Wayland colour-management feature (and the Flatpak launcher's own `--enable-features`). All features are now merged into one value (`applyEnableFeatures()`).
 
 ## Pseudo-HDR: as close as an SDR screen allows
 

@@ -72,6 +72,15 @@ export const Preload = {
         return pkg.version
     },
 
+    // Window-system facts for the HDR panel: whether this window can be HDR at all.
+    getDisplayInfo(){
+        try {
+            return ipcRenderer.sendSync('greenlight-display-info') as { platform: string; session: string; nativeHdrBlocker: string | null }
+        } catch {
+            return null
+        }
+    },
+
     isWebUI(){
         return false
     },

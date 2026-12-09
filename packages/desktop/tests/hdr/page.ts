@@ -1,7 +1,7 @@
 // GPU tests for the HDR stage of the stream pipeline. Bundled by run.mjs and run
 // in a real Electron renderer (CanvasHDR on), reading back the drawn pixels.
 import { Upscaler, DEFAULT_SETTINGS } from '../../renderer/lib/upscaler/upscaler'
-import { DEFAULT_HDR, NEUTRAL_HDR, HdrSettings, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, clampHdr } from '../../renderer/lib/hdr/hdr'
+import { DEFAULT_HDR, NEUTRAL_HDR, HdrSettings, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, clampHdr, resolveOutput, highlightNits, peakForDisplay } from '../../renderer/lib/hdr/hdr'
 
 const W = 256, H = 64
 type Px = Float32Array | Uint8Array
@@ -265,6 +265,24 @@ async function run() {
     {
         const c = clampHdr({ ...DEFAULT_HDR, peak: 99, knee: -1, mode: 'bogus' as any, vibrance: NaN })
         check('clampHdr bounds values', c.peak === 10 && c.knee === 0.3 && c.mode === 'off' && c.vibrance === DEFAULT_HDR.vibrance)
+    }
+
+    // 10b. a window that can't be HDR (Steam Game Mode, X11): never write native values
+    {
+        const blocker = 'Steam Game Mode: test'
+        const forced = resolveOutput({ ...DEFAULT_HDR, mode: 'native' }, true, true, blocker)
+        const auto = resolveOutput({ ...DEFAULT_HDR, mode: 'auto' }, true, true, blocker)
+        const pseudo = resolveOutput({ ...DEFAULT_HDR, mode: 'pseudo' }, true, true, blocker)
+        check('blocker: forced native falls back to pseudo', forced.out === OUT_PSEUDO && forced.reason === blocker, forced.reason)
+        check('blocker: auto on an HDR display still pseudo', auto.out === OUT_PSEUDO)
+        check('blocker: pseudo and off unchanged', pseudo.out === OUT_PSEUDO && resolveOutput({ ...DEFAULT_HDR, mode: 'off' }, true, true, blocker).out === OUT_OFF)
+        const free = resolveOutput({ ...DEFAULT_HDR, mode: 'native' }, true, false, null)
+        check('no blocker: forced native still native', free.out === OUT_SCRGB, free.reason)
+        // Display peak: "use full display peak" lands the brightest highlight on it
+        const s = { ...DEFAULT_HDR, paperWhite: 200, displayPeak: 1000 }
+        const p = peakForDisplay(s)
+        check('peakForDisplay: highlights reach the display peak', p === 5 && highlightNits({ ...s, peak: p }) === 1000, `${p}x`)
+        check('peakForDisplay: clamped to 1..10', peakForDisplay({ ...s, displayPeak: 4000, paperWhite: 80 }) === 10 && peakForDisplay({ ...s, displayPeak: 200, paperWhite: 400 }) === 1)
     }
 
     // 11. upscaler + HDR together (FSR), and upscaler alone still works

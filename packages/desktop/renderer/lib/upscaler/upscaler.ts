@@ -13,7 +13,7 @@
 // FSR and HDR are independent: either can run on its own.
 import { upscalerProbe } from '../framepacing'
 import { pacerBridge } from '../framepacer'
-import { HdrSettings, DEFAULT_HDR, HDR_GLSL, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, wantsFloatOutput, resolveOutput, displayIsHdr, clampHdr } from '../hdr/hdr'
+import { HdrSettings, DEFAULT_HDR, HDR_GLSL, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, wantsFloatOutput, resolveOutput, displayIsHdr, nativeHdrBlocker, clampHdr } from '../hdr/hdr'
 
 export interface UpscalerSettings {
     enabled: boolean
@@ -259,6 +259,8 @@ export class Upscaler {
     private floatRefused = false // driver wouldn't give us an RGBA16F drawing buffer
     private blur: { tex: WebGLTexture; fbo: WebGLFramebuffer; w: number; h: number; levels: number } | null = null
     private mql: MediaQueryList | null = null
+    // fixed for the process: the window system can't change without a restart
+    private blocker: string | null = nativeHdrBlocker()
     private onDisplayChange = () => { if (!pacerBridge.pacer) this.render() }
     private vbo: WebGLBuffer
     private srcTex: WebGLTexture
@@ -460,7 +462,7 @@ export class Upscaler {
     // Which HDR output is in effect right now; also refreshes the HDR status fields.
     private resolveHdr(): number {
         const displayHdr = displayIsHdr()
-        const res = resolveOutput(this.hdr, this.floatCtx && !this.floatRefused, displayHdr)
+        const res = resolveOutput(this.hdr, this.floatCtx && !this.floatRefused, displayHdr, this.blocker)
         this.status.displayHdr = displayHdr
         this.status.hdrReason = this.floatRefused && res.out === OUT_PSEUDO && this.hdr.mode !== 'pseudo'
             ? 'GPU refused the HDR buffer, using pseudo-HDR' : res.reason

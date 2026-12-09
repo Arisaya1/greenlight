@@ -121,19 +121,55 @@ export function displayIsHdr(): boolean {
     }
 }
 
+// Why this window can't be shown in HDR at all (Steam Game Mode, X11), from the main
+// process. null when native HDR is possible, or when we can't tell (web UI, tests).
+export function nativeHdrBlocker(): string | null {
+    try {
+        const g = (window as any).Greenlight
+        const info = g && typeof g.getDisplayInfo === 'function' ? g.getDisplayInfo() : null
+        return info && typeof info.nativeHdrBlocker === 'string' ? info.nativeHdrBlocker : null
+    } catch {
+        return null
+    }
+}
+
+// Linux reports its window system, used for clearer status text.
+export function displaySession(): string | null {
+    try {
+        const g = (window as any).Greenlight
+        const info = g && typeof g.getDisplayInfo === 'function' ? g.getDisplayInfo() : null
+        return info && typeof info.session === 'string' ? info.session : null
+    } catch {
+        return null
+    }
+}
+
+// Brightest value the native expansion produces, before the roll-off (nits).
+export function highlightNits(s: HdrSettings): number {
+    return s.peak * s.paperWhite
+}
+
+// Highlight peak that makes the brightest highlight land on the display's peak.
+export function peakForDisplay(s: HdrSettings): number {
+    return Math.min(10, Math.max(1, Math.round((s.displayPeak / s.paperWhite) * 10) / 10))
+}
+
 // Which output the pipeline should use right now. 0 = off, 1 = native scRGB, 2 = native PQ, 3 = pseudo
 export const OUT_OFF = 0, OUT_SCRGB = 1, OUT_PQ = 2, OUT_PSEUDO = 3
 
-export function resolveOutput(s: HdrSettings, floatCtx: boolean, displayHdr: boolean): { out: number; reason: string } {
+// blocker: the window can't be HDR here (see nativeHdrBlocker). Native values would only
+// be clipped to SDR white by the compositor, so even forced Native uses pseudo-HDR.
+export function resolveOutput(s: HdrSettings, floatCtx: boolean, displayHdr: boolean, blocker: string | null = null): { out: number; reason: string } {
     if (s.mode === 'off') return { out: OUT_OFF, reason: 'Off' }
     const native = s.signal === 'pq' ? OUT_PQ : OUT_SCRGB
     if (s.mode === 'pseudo') return { out: OUT_PSEUDO, reason: 'Pseudo-HDR (forced)' }
+    if (blocker) return { out: OUT_PSEUDO, reason: blocker }
     if (!canvasHdrSupported()) return { out: OUT_PSEUDO, reason: 'This Chromium build has no canvas HDR, using pseudo-HDR' }
     if (!floatCtx) return { out: OUT_PSEUDO, reason: 'No float output buffer, using pseudo-HDR' }
     if (s.mode === 'native') return { out: native, reason: displayHdr ? 'Native HDR' : 'Native HDR (forced, display reports SDR)' }
     return displayHdr
         ? { out: native, reason: 'Native HDR (display is in HDR mode)' }
-        : { out: OUT_PSEUDO, reason: 'Display is SDR, using pseudo-HDR' }
+        : { out: OUT_PSEUDO, reason: 'The OS reports this display as SDR (turn on HDR in the system display settings), using pseudo-HDR' }
 }
 
 // Calibration pattern layout (fractions of the canvas, y from the top). The label

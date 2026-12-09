@@ -1,5 +1,5 @@
 import React from 'react'
-import { HdrSettings, HDR_PRESETS, DEFAULT_HDR, PATTERN, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, canvasHdrSupported } from '../../lib/hdr/hdr'
+import { HdrSettings, HDR_PRESETS, DEFAULT_HDR, PATTERN, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, canvasHdrSupported, nativeHdrBlocker, displaySession, highlightNits, peakForDisplay } from '../../lib/hdr/hdr'
 import { VideoPipeline } from './usevideopipeline'
 import { useSettings } from '../../context/userContext'
 
@@ -67,8 +67,15 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
     const { settings, setSettings } = useSettings()
     const [advanced, setAdvanced] = React.useState(false)
     const isLinux = typeof navigator !== 'undefined' && /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent)
+    // Set when this window can't be HDR at all (Steam Game Mode, X11): native sliders would do nothing.
+    const blocker = React.useMemo(nativeHdrBlocker, [])
+    const session = React.useMemo(displaySession, [])
     const nativeOut = status && (status.hdrOut === OUT_SCRGB || status.hdrOut === OUT_PQ)
-    const showNative = hdr.mode === 'native' || (hdr.mode === 'auto' && (nativeOut || status?.displayHdr))
+    const showNative = !!nativeOut || (!blocker && (hdr.mode === 'native' || (hdr.mode === 'auto' && !!status?.displayHdr)))
+    // Forced native on a surface the OS calls SDR: everything above SDR white is clipped.
+    const nativeOnSdr = !!nativeOut && hdr.mode === 'native' && status?.displayHdr === false
+    const topNits = highlightNits(hdr)
+    const peakLimits = topNits > hdr.displayPeak * 0.75
     const showPseudo = hdr.mode === 'pseudo' || (hdr.mode === 'auto' && !nativeOut)
     const off = hdr.mode === 'off'
     const pct = (v: number) => Math.round(v * 100) + '%'
@@ -94,10 +101,15 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
             </div>
             <div className="hdr_note">
                 {hdr.mode === 'auto' && 'Real HDR output when the display is in HDR mode, pseudo-HDR otherwise.'}
-                {hdr.mode === 'native' && 'Always outputs real HDR. Highlights clip if the display is not in HDR mode.'}
+                {hdr.mode === 'native' && !blocker && 'Always outputs real HDR, even if the OS says the display is SDR.'}
+                {(hdr.mode === 'native' || hdr.mode === 'auto') && blocker && <b>No real HDR here. {blocker}</b>}
                 {hdr.mode === 'pseudo' && 'HDR look on any display: brighter highlights, deeper blacks, more depth. Good for OLEDs and the Steam Deck.'}
                 {hdr.mode === 'off' && 'The stream is an SDR signal. HDR here expands it to HDR (like Windows AutoHDR).'}
             </div>
+
+            {nativeOnSdr && (
+                <div className="hdr_note"><b>The OS reports this display as SDR.</b> The window is not being shown in HDR, so everything above SDR white is clipped: Highlight peak and Display peak will look like they do nothing. Turn on HDR in the system display settings (Windows: Use HDR; KDE: Display Configuration › HDR), or use Auto.</div>
+            )}
 
             {!off && (
                 <React.Fragment>
@@ -178,9 +190,17 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
                     )}
                     {showNative && (
                         <React.Fragment>
-                            <Slider label="Display peak" value={hdr.displayPeak} min={200} max={4000} step={10} def={1000} fmt={nits}
-                                title="Your display's real maximum brightness. Highlights roll off into it instead of clipping. Find it with the test pattern."
+                            <Slider label="Display peak" value={hdr.displayPeak} min={200} max={4000} step={10} def={1000}
+                                fmt={v => nits(v) + (peakLimits ? '' : ' · not limiting')}
+                                title="Your display's real maximum brightness (like Max/Peak brightness in a game's HDR menu). Highlights roll off into it instead of clipping. Find it with the test pattern."
                                 onChange={v => update({ displayPeak: v })} />
+                            <div className="hdr_note">
+                                Brightest highlight: {nits(topNits)}{peakLimits ? `, rolled off into ${nits(hdr.displayPeak)}.` : `, below the display peak, so Display peak isn't changing anything yet.`}
+                            </div>
+                            <button className="hdr_advanced" onClick={() => update({ peak: peakForDisplay(hdr) })}
+                                title="Sets Highlight peak so the brightest highlight lands on Display peak, the way a game uses its peak-brightness setting.">
+                                <i className="fa-solid fa-sun"></i> Use full display peak ({(peakForDisplay(hdr)).toFixed(1)}×)
+                            </button>
                             <Slider label="Paper white" value={hdr.paperWhite} min={80} max={400} step={1} def={203} fmt={nits}
                                 title="Brightness of normal (SDR-level) content. 203 nits is the BT.2408 reference."
                                 onChange={v => update({ paperWhite: v })} />
@@ -201,7 +221,9 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
                 <label className="upscaler_opt upscaler_check" title="Runs Greenlight as a native Wayland app with the color-management protocol, so KDE Plasma (and other compositors that support it) can show real HDR. Takes effect after a restart.">
                     <input type="checkbox" checked={!!settings.video_hdr_wayland}
                         onChange={e => setSettings({ ...settings, video_hdr_wayland: e.target.checked })} />
-                    <span>Native HDR on Linux (Wayland)<small>Restart Greenlight to apply. For KDE Plasma with HDR on (Bazzite / Steam Deck desktop mode). Game Mode runs through Xwayland, so it uses pseudo-HDR.</small></span>
+                    <span>Native HDR on Linux (Wayland)<small>{session === 'gamescope'
+                        ? 'No effect in Steam Game Mode: gamescope only does HDR for Vulkan HDR10 swapchains (Proton games), which Chromium can\'t create. It applies in Desktop Mode (KDE Plasma with HDR on). Restart to apply.'
+                        : 'Restart Greenlight to apply. For KDE Plasma with HDR on (Bazzite / Steam Deck desktop mode).' + (session ? ` Running on: ${session === 'wayland' ? 'Wayland' : 'X11'}.` : '')}</small></span>
                 </label>
             )}
             {!canvasHdrSupported() && hdr.mode !== 'off' && hdr.mode !== 'pseudo' && (
