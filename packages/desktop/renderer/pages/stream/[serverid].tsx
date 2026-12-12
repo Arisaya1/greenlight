@@ -9,6 +9,34 @@ import StreamPreload from '../../components/ui/streampreload'
 import Ipc from '../../lib/ipc'
 import { useTranslation } from 'react-i18next'
 
+const ICE_GATHERING_TIMEOUT_MS = 3000
+
+// Resolves once the peer connection has finished gathering local ICE candidates,
+// or after `timeout` ms (whichever comes first). Never rejects.
+function waitForIceGathering(pc:RTCPeerConnection | undefined, timeout:number):Promise<void> {
+    return new Promise((resolve) => {
+        if(pc === undefined || pc.iceGatheringState === 'complete'){
+            resolve()
+            return
+        }
+
+        let timer = undefined
+        const done = () => {
+            clearTimeout(timer)
+            pc.removeEventListener('icegatheringstatechange', onChange)
+            resolve()
+        }
+        const onChange = () => {
+            if(pc.iceGatheringState === 'complete'){ done() }
+        }
+        timer = setTimeout(() => {
+            console.warn('ICE gathering did not complete within '+timeout+'ms, sending the candidates we have')
+            done()
+        }, timeout)
+        pc.addEventListener('icegatheringstatechange', onChange)
+    })
+}
+
 function Stream() {
     const router = useRouter()
     const { settings } = useSettings()
@@ -65,29 +93,35 @@ function Stream() {
                 }).then((sdpResult:any) => {
                     xPlayer.setRemoteOffer(sdpResult.sdp)
 
-                    // Gather candidates
-                    const iceCandidates = xPlayer.getIceCandidates()
-                    const candidates = []
-                    for(const candidate in iceCandidates){
-                        candidates.push({
-                            candidate: iceCandidates[candidate].candidate,
-                            sdpMLineIndex: iceCandidates[candidate].sdpMLineIndex,
-                            sdpMid: iceCandidates[candidate].sdpMid,
+                    // Wait for ICE gathering (incl. STUN / server-reflexive candidates) before
+                    // sending our candidates. Without our public address the console cannot
+                    // reach us from outside the home network (Remote Play over the internet).
+                    return waitForIceGathering(xPlayer._webrtcClient, ICE_GATHERING_TIMEOUT_MS).then(() => {
+
+                        // Gather candidates
+                        const iceCandidates = xPlayer.getIceCandidates()
+                        const candidates = []
+                        for(const candidate in iceCandidates){
+                            candidates.push({
+                                candidate: iceCandidates[candidate].candidate,
+                                sdpMLineIndex: iceCandidates[candidate].sdpMLineIndex,
+                                sdpMid: iceCandidates[candidate].sdpMid,
+                            })
+                        }
+
+                        Ipc.send('streaming', 'sendIce', {
+                            sessionId: sessionId,
+                            ice: candidates,
+                        }).then((iceResult:any) => {
+                            console.log(iceResult)
+                            xPlayer.setIceCandidates(iceResult)
+
+                            // All done. Waiting for the event 'connectionstate' to be triggered
+
+                        }).catch((error) => {
+                            console.log('ICE Exchange error:', error)
+                            alert(t('errors.ICEExchangeError') + ' ' + JSON.stringify(error))
                         })
-                    }
-
-                    Ipc.send('streaming', 'sendIce', {
-                        sessionId: sessionId,
-                        ice: candidates,
-                    }).then((iceResult:any) => {
-                        console.log(iceResult)
-                        xPlayer.setIceCandidates(iceResult)
-
-                        // All done. Waiting for the event 'connectionstate' to be triggered
-
-                    }).catch((error) => {
-                        console.log('ICE Exchange error:', error)
-                        alert(t('errors.ICEExchangeError') + ' ' + JSON.stringify(error))
                     })
 
                 }).catch((error) => {
