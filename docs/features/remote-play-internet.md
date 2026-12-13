@@ -69,6 +69,60 @@ address. On the LAN that is fine; from far away it isn't.
 | `main/helpers/streammanager.ts` | Fetches `/configuration` once a home session is `Provisioned`. If the request fails or takes longer than 5 s, it falls back to the old behaviour. |
 | `renderer/pages/stream/[serverid].tsx` | Waits for ICE gathering to complete, up to 3 s, before sending the local candidates. |
 
+## Tests
+
+`yarn desktop test:remoteplay` runs three files in `packages/desktop/tests/remoteplay/`:
+
+* `remoteice.test.ts`: unit tests for the candidate list. They include a copy of the old
+  (pre-PR) candidate code, so each test shows the old list next to the new one.
+* `iceroute.test.ts`: unit tests for the route logger below.
+* `remoteplay.e2e.test.mjs`: real Chromium WebRTC (Electron, the same engine Greenlight
+  ships) connecting to a simulated console (a [werift](https://github.com/shinyoshiaki/werift-webrtc)
+  peer). The console's own candidate is rewritten to an address nobody can reach, like a
+  LAN address seen from far away, and the console is not told the client's candidates,
+  like a client behind a normal router. Results:
+
+| Scenario | Connects? |
+| --- | --- |
+| Old code, console without Teredo | No |
+| PR #8, `/configuration` answered | Yes, through the `serverDetails` address |
+| PR #8, `/configuration` failed | No |
+| Old code, console with a working Teredo address | Yes (old code already decoded it) |
+| PR #8, public address that refuses incoming traffic (like CGNAT) | No |
+| Old code, console able to reach the client itself (for example both on IPv6) | Yes, peer-reflexive |
+
+What the tests prove: when the console has no working Teredo address, the old app had no
+reachable address for it at all, and PR #8 supplies one. What they can't prove: whether a
+real home router or carrier NAT lets that traffic in. That needs a test on a real network.
+
+### Starlink and other carrier-grade NAT
+
+Starlink gives homes a shared IPv4 address behind carrier-grade NAT (CGNAT) plus public
+IPv6. The console's Teredo often can't qualify there, which is exactly the case PR #8
+adds an address for. Whether the IPv4 address in `serverDetails` then accepts the
+connection depends on how the carrier NAT handles UDP hole punching; port forwarding is
+not possible behind CGNAT. Public IPv6 on both ends avoids NAT entirely.
+
+## Which route did it use? (compare with Chrome)
+
+Greenlight now logs the route WebRTC picked, as a line starting with
+`[RemotePlay] ICE connected:` or `[RemotePlay] ICE failed:`. It's printed in the terminal
+when Greenlight is started from one, and in the developer tools console. Possible routes:
+
+* `direct over IPv4 to the console's public address`: the PR #8 / Teredo route.
+* `direct over IPv6`: native IPv6 on both ends.
+* `relayed through a TURN server`: a relay server carried the stream.
+* `direct; the console reached us first (peer-reflexive)`.
+
+To see what Chrome does on the same network, open `chrome://webrtc-internals` in another
+tab before starting Remote Play on xbox.com. Open the connection, find the
+`candidate-pair` marked as selected (or the "ICE candidate pair" stats with
+`state: succeeded`), and read the remote candidate's type and address:
+
+* a public IPv4 address with type `host`: same route as PR #8.
+* an IPv6 address: Chrome is using IPv6; check that the network Greenlight runs on has IPv6.
+* type `relay`: Chrome goes through Microsoft's relay; PR #8 alone can't match that.
+
 ## Troubleshooting
 
 * In the main-process log, look for `Remote Play configuration serverDetails:`. If it

@@ -8,6 +8,7 @@ import StreamComponent from '../../components/ui/streamcomponent'
 import StreamPreload from '../../components/ui/streampreload'
 import Ipc from '../../lib/ipc'
 import { useTranslation } from 'react-i18next'
+import { watchIceRoute } from '../../lib/iceroute'
 
 const ICE_GATHERING_TIMEOUT_MS = 3000
 
@@ -61,6 +62,12 @@ function Stream() {
         if(xPlayer !== undefined){
             document.getElementById('streamComponentHolder').innerHTML = '<div id="streamComponent" class="size_'+settings.video_size+'"></div>'
             xPlayer.bind()
+
+            // Log which network route WebRTC picks (compare with chrome://webrtc-internals)
+            watchIceRoute(xPlayer._webrtcClient, (message, route, state) => {
+                console.log(message, route)
+                Ipc.send('streaming', 'logIceRoute', { state, summary: route.summary, route }).catch(() => { /* logging only */ })
+            })
 
             // Set bitrates & video codec profiles
             if((streamType === 'cloud') ? settings.xcloud_bitrate : settings.xhome_bitrate > 0){
