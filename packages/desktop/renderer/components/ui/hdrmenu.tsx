@@ -1,5 +1,5 @@
 import React from 'react'
-import { HdrSettings, HDR_PRESETS, DEFAULT_HDR, PATTERN, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, canvasHdrSupported, nativeHdrBlocker, displaySession, highlightNits, peakForDisplay } from '../../lib/hdr/hdr'
+import { HdrSettings, HDR_PRESETS, DEFAULT_HDR, PATTERN, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, OUT_GAMESCOPE, canvasHdrSupported, nativeHdrBlocker, displaySession, highlightNits, peakForDisplay, gamescopeSdrWhite } from '../../lib/hdr/hdr'
 import { VideoPipeline } from './usevideopipeline'
 import { useSettings } from '../../context/userContext'
 
@@ -35,8 +35,10 @@ export function hdrStatusText(status: VideoPipeline['status'], hdr: HdrSettings)
     if (status.error && status.hdrOut === OUT_OFF) return 'Error: ' + status.error
     const out = status.hdrOut === OUT_SCRGB ? 'Native HDR · scRGB'
         : status.hdrOut === OUT_PQ ? 'Native HDR · HDR10 PQ'
-            : status.hdrOut === OUT_PSEUDO ? 'Pseudo-HDR' : 'Idle'
-    return `${out} — ${status.hdrReason}. Display: ${status.displayHdr ? 'HDR' : 'SDR'}.`
+            : status.hdrOut === OUT_GAMESCOPE ? 'Game Mode HDR'
+                : status.hdrOut === OUT_PSEUDO ? 'Pseudo-HDR' : 'Idle'
+    const display = status.hdrOut === OUT_GAMESCOPE ? 'HDR (gamescope)' : status.displayHdr ? 'HDR' : 'SDR'
+    return `${out} — ${status.hdrReason}. Display: ${display}.`
 }
 
 // Labels drawn over the calibration pattern (the pattern itself is in the shader).
@@ -70,10 +72,14 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
     // Set when this window can't be HDR at all (Steam Game Mode, X11): native sliders would do nothing.
     const blocker = React.useMemo(nativeHdrBlocker, [])
     const session = React.useMemo(displaySession, [])
-    const nativeOut = status && (status.hdrOut === OUT_SCRGB || status.hdrOut === OUT_PQ)
-    const showNative = !!nativeOut || (!blocker && (hdr.mode === 'native' || (hdr.mode === 'auto' && !!status?.displayHdr)))
+    // Steam Game Mode with HDR on: real highlights through gamescope's SDR content brightness.
+    const gamescopeOut = status?.hdrOut === OUT_GAMESCOPE
+    const canvasNativeOut = status && (status.hdrOut === OUT_SCRGB || status.hdrOut === OUT_PQ)
+    const nativeOut = !!canvasNativeOut || gamescopeOut
+    const showNative = nativeOut || (!blocker && (hdr.mode === 'native' || (hdr.mode === 'auto' && !!status?.displayHdr)))
     // Forced native on a surface the OS calls SDR: everything above SDR white is clipped.
-    const nativeOnSdr = !!nativeOut && hdr.mode === 'native' && status?.displayHdr === false
+    const nativeOnSdr = !!canvasNativeOut && hdr.mode === 'native' && status?.displayHdr === false
+    const gsWhite = gamescopeSdrWhite(hdr)
     const topNits = highlightNits(hdr)
     const peakLimits = topNits > hdr.displayPeak * 0.75
     const showPseudo = hdr.mode === 'pseudo' || (hdr.mode === 'auto' && !nativeOut)
@@ -102,7 +108,8 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
             <div className="hdr_note">
                 {hdr.mode === 'auto' && 'Real HDR output when the display is in HDR mode, pseudo-HDR otherwise.'}
                 {hdr.mode === 'native' && !blocker && 'Always outputs real HDR, even if the OS says the display is SDR.'}
-                {(hdr.mode === 'native' || hdr.mode === 'auto') && blocker && <b>No real HDR here. {blocker}</b>}
+                {(hdr.mode === 'native' || hdr.mode === 'auto') && blocker && gamescopeOut && <b>Steam Game Mode HDR: Greenlight raises gamescope&apos;s SDR content brightness to {nits(gsWhite)} while the stream is on and draws normal content at paper white, so highlights really reach {nits(gsWhite)}. It goes back when you leave the stream.</b>}
+                {(hdr.mode === 'native' || hdr.mode === 'auto') && blocker && !gamescopeOut && <b>No real HDR here. {blocker}</b>}
                 {hdr.mode === 'pseudo' && 'HDR look on any display: brighter highlights, deeper blacks, more depth. Good for OLEDs and the Steam Deck.'}
                 {hdr.mode === 'off' && 'The stream is an SDR signal. HDR here expands it to HDR (like Windows AutoHDR).'}
             </div>
@@ -161,7 +168,7 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
                                 <button className={!hdr.gamma22 ? 'on' : ''} onClick={() => update({ gamma22: false })}>sRGB</button>
                             </div>
 
-                            {hdr.mode !== 'pseudo' && (
+                            {hdr.mode !== 'pseudo' && !gamescopeOut && session !== 'gamescope' && (
                                 <React.Fragment>
                                     <div className="upscaler_label">Native signal</div>
                                     <div className="upscaler_seg">
@@ -181,8 +188,9 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
                     </label>
                     {hdr.testPattern && (
                         <ol className="hdr_steps">
+                            {gamescopeOut && <li>First set <b>Highlight peak</b> high and <b>Display peak</b> to 1000 so the tiles have room.</li>}
                             {showNative && <li>Peak row: set <b>Display peak</b> to the brightest tile whose inner square is still visible.</li>}
-                            {showNative && hdr.signal === 'scrgb' && <li>Set <b>Windows SDR white</b> to match Settings › Display › HDR › &quot;SDR content brightness&quot; (80 + 4 nits per step on most PCs).</li>}
+                            {showNative && !gamescopeOut && hdr.signal === 'scrgb' && <li>Set <b>Windows SDR white</b> to match Settings › Display › HDR › &quot;SDR content brightness&quot; (80 + 4 nits per step on most PCs).</li>}
                             {showNative && <li>Set <b>Paper white</b> to how bright you want normal content (203 nits is the reference, ~100–150 for a dark room).</li>}
                             <li>Black row: raise <b>Black crush</b> until 0% is fully black, but keep 2% visible.</li>
                             {showPseudo && <li>White row: lower <b>Highlight boost</b> if inner squares near 100% vanish.</li>}
@@ -196,6 +204,7 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
                                 onChange={v => update({ displayPeak: v })} />
                             <div className="hdr_note">
                                 Brightest highlight: {nits(topNits)}{peakLimits ? `, rolled off into ${nits(hdr.displayPeak)}.` : `, below the display peak, so Display peak isn't changing anything yet.`}
+                                {gamescopeOut && ` gamescope's SDR content brightness is ${nits(gsWhite)} while streaming, so the Steam overlay is that bright too.`}
                             </div>
                             <button className="hdr_advanced" onClick={() => update({ peak: peakForDisplay(hdr) })}
                                 title="Sets Highlight peak so the brightest highlight lands on Display peak, the way a game uses its peak-brightness setting.">
@@ -204,7 +213,7 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
                             <Slider label="Paper white" value={hdr.paperWhite} min={80} max={400} step={1} def={203} fmt={nits}
                                 title="Brightness of normal (SDR-level) content. 203 nits is the BT.2408 reference."
                                 onChange={v => update({ paperWhite: v })} />
-                            {hdr.signal === 'scrgb' && (
+                            {hdr.signal === 'scrgb' && !gamescopeOut && (
                                 <Slider label="Windows SDR white" value={hdr.osSdrWhite} min={80} max={480} step={1} def={203} fmt={nits}
                                     title="The OS's SDR white level (Windows: Settings › Display › HDR › SDR content brightness). Lets scRGB output hit exact nits."
                                     onChange={v => update({ osSdrWhite: v })} />
@@ -222,7 +231,7 @@ export default function HdrMenu({ open, onClose, pipeline }: { open: boolean; on
                     <input type="checkbox" checked={!!settings.video_hdr_wayland}
                         onChange={e => setSettings({ ...settings, video_hdr_wayland: e.target.checked })} />
                     <span>Native HDR on Linux (Wayland)<small>{session === 'gamescope'
-                        ? 'No effect in Steam Game Mode: gamescope only does HDR for Vulkan HDR10 swapchains (Proton games), which Chromium can\'t create. It applies in Desktop Mode (KDE Plasma with HDR on). Restart to apply.'
+                        ? 'Not needed in Steam Game Mode: turn on HDR in Steam\'s display settings and Auto uses Game Mode HDR. This option is for Desktop Mode (KDE Plasma with HDR on). Restart to apply.'
                         : 'Restart Greenlight to apply. For KDE Plasma with HDR on (Bazzite / Steam Deck desktop mode).' + (session ? ` Running on: ${session === 'wayland' ? 'Wayland' : 'X11'}.` : '')}</small></span>
                 </label>
             )}

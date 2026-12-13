@@ -5,6 +5,7 @@ import Debug from 'debug'
 import { createWindow, xboxWorker, updater } from './helpers'
 import Authentication from './authentication'
 import Ipc from './ipc'
+import { GamescopeHdr } from './gamescope'
 import WebUI from './webui'
 
 import xboxWebApi from 'xbox-webapi'
@@ -49,6 +50,10 @@ export default class Application {
     // instead of adding to it, so every feature goes into this list and is set once.
     private _enableFeatures: string[] = []
     public _displayInfo: DisplayInfo = { platform: process.platform, session: 'other', nativeHdrBlocker: null }
+    // Steam Game Mode: reads gamescope's HDR state and sets its SDR content brightness
+    // while the stream uses Game Mode HDR (main/gamescope.ts).
+    private _gamescopeHdr: GamescopeHdr | null = null
+    private _gamescopeRestored = false
 
     public _mainWindow
     public _ipc:Ipc
@@ -88,6 +93,16 @@ export default class Application {
         // The renderer asks for this synchronously when it decides between native and
         // pseudo-HDR (lib/hdr/hdr.ts).
         ipcMain.on('greenlight-display-info', (event) => { event.returnValue = this._displayInfo })
+
+        // Game Mode HDR: the renderer reads the polled state synchronously and asks for an
+        // SDR content brightness (nits) while it draws with OUT_GAMESCOPE, null to restore.
+        ipcMain.on('greenlight-gamescope-hdr', (event) => {
+            event.returnValue = this._gamescopeHdr ? this._gamescopeHdr.state : null
+        })
+        ipcMain.on('greenlight-gamescope-sdr-white', (_event, nits) => {
+            if(!this._gamescopeHdr) return
+            this._gamescopeHdr.setSdrWhite(typeof nits === 'number' ? nits : null).catch(() => false)
+        })
 
         this.readStartupFlags()
         this.loadApplicationDefaults()
@@ -167,8 +182,10 @@ export default class Application {
 
         let blocker: string | null = null
         if(session === 'gamescope'){
-            blocker = 'Steam Game Mode: gamescope only switches to HDR for apps that present an HDR10 Vulkan swapchain, the way Proton games do. '
-                + 'Chromium (and so Greenlight) can\'t, so the screen stays SDR. Using pseudo-HDR. For real HDR, use Desktop Mode (KDE Plasma) with HDR on.'
+            blocker = 'Steam Game Mode with HDR off: the screen is SDR, so this uses pseudo-HDR. Turn on HDR in Steam › Settings › Display '
+                + '(HDR panels like the Steam Deck OLED) and Auto switches to Game Mode HDR.'
+            this._gamescopeHdr = new GamescopeHdr(process.env.DISPLAY || '')
+            this._gamescopeHdr.start()
         } else if(session === 'x11'){
             blocker = haveWayland
                 ? 'Greenlight is running on X11, which has no HDR. Turn on "Native HDR on Linux (Wayland)" below and restart Greenlight.'
@@ -258,6 +275,17 @@ export default class Application {
             (this._mainWindow !== undefined) ? this._mainWindow.show() : this.openMainWindow()
         })
         ElectronApp.on('before-quit', () => this._isQuitting = true)
+
+        // Put gamescope's SDR content brightness back before exiting, or the Steam UI stays
+        // as bright as the last stream's highlights.
+        ElectronApp.on('will-quit', (event) => {
+            if(!this._gamescopeHdr || this._gamescopeRestored) return
+            event.preventDefault()
+            this._gamescopeRestored = true
+            const done = () => ElectronApp.quit()
+            const t = setTimeout(done, 1500)
+            this._gamescopeHdr.dispose().finally(() => { clearTimeout(t); done() })
+        })
     }
 
     _webApi:xboxWebApi

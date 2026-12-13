@@ -9,8 +9,11 @@
 //    are brighter than SDR white, so highlights really go up to the display's peak.
 //    Either scRGB (extended sRGB, relative to the OS's SDR white) or HDR10 (PQ,
 //    absolute nits, BT.2020).
-//  - pseudo: for SDR displays (or when the compositor can't do HDR, e.g. Steam Deck
-//    Game Mode through Xwayland). The same expansion is rolled back into 0..1 with a
+//  - gamescope: Steam Game Mode with HDR on (Steam Deck OLED, HDR TVs). The window is
+//    SDR, but gamescope shows SDR at pow(v, 2.2) * W nits and lets us raise W (see
+//    main/gamescope.ts). We ask for W = the brightest highlight and draw normal content
+//    darker, so it still lands at paper white: real HDR highlights through an SDR window.
+//  - pseudo: for SDR displays (or Game Mode with HDR off, or X11). The same expansion is rolled back into 0..1 with a
 //    soft shoulder, plus local contrast, deeper blacks and vibrance. An optional
 //    brightness reserve darkens paper white so highlights keep real headroom when
 //    you turn the panel brightness up (works well on OLEDs).
@@ -154,15 +157,56 @@ export function peakForDisplay(s: HdrSettings): number {
     return Math.min(10, Math.max(1, Math.round((s.displayPeak / s.paperWhite) * 10) / 10))
 }
 
-// Which output the pipeline should use right now. 0 = off, 1 = native scRGB, 2 = native PQ, 3 = pseudo
-export const OUT_OFF = 0, OUT_SCRGB = 1, OUT_PQ = 2, OUT_PSEUDO = 3
+// Which output the pipeline should use right now. 0 = off, 1 = native scRGB, 2 = native PQ, 3 = pseudo,
+// 4 = Steam Game Mode HDR through gamescope's SDR content brightness
+export const OUT_OFF = 0, OUT_SCRGB = 1, OUT_PQ = 2, OUT_PSEUDO = 3, OUT_GAMESCOPE = 4
+
+// Whether gamescope is driving the panel in HDR right now (Steam Game Mode with HDR on in
+// Steam's display settings). The main process polls it (main/gamescope.ts).
+export function gamescopeHdrActive(): boolean {
+    try {
+        const g = (window as any).Greenlight
+        const st = g && typeof g.getGamescopeHdr === 'function' ? g.getGamescopeHdr() : null
+        return !!(st && st.available && st.outputHdr)
+    } catch {
+        return false
+    }
+}
+
+// The SDR white (nits) to ask gamescope for: the brightest highlight, capped by Display
+// peak, and never below paper white. Kept as low as the picture needs, so normal content
+// keeps as many 8-bit steps as possible (and the Steam overlay isn't brighter than needed).
+export function gamescopeSdrWhite(s: Pick<HdrSettings, 'paperWhite' | 'peak' | 'displayPeak'>): number {
+    return Math.round(Math.max(s.paperWhite, Math.min(s.displayPeak, s.peak * s.paperWhite)))
+}
+
+// gamescope shows an SDR code v at pow(v, 2.2) * W nits. These mirror the shader.
+export function gamescopeEncode(nits: number, sdrWhite: number): number {
+    return Math.pow(Math.min(1, Math.max(0, nits / sdrWhite)), 1 / 2.2)
+}
+export function gamescopeDecode(code: number, sdrWhite: number): number {
+    return Math.pow(code, 2.2) * sdrWhite
+}
+// Scalar version of the shader's rollOff() with the roll-off target W.
+export function gamescopeRollOff(nits: number, paperWhite: number, peak: number, target: number): number {
+    const P = paperWhite * peak / target
+    const mx = nits / target
+    const S = 0.75
+    if (P > 1 && mx > S) {
+        const k = (P - 1) / ((1 - S) * (P - S))
+        return (S + (mx - S) / (1 + (mx - S) * k)) * target
+    }
+    return nits
+}
 
 // blocker: the window can't be HDR here (see nativeHdrBlocker). Native values would only
 // be clipped to SDR white by the compositor, so even forced Native uses pseudo-HDR.
-export function resolveOutput(s: HdrSettings, floatCtx: boolean, displayHdr: boolean, blocker: string | null = null): { out: number; reason: string } {
+// gamescopeHdr: Steam Game Mode with gamescope's output in HDR (see gamescopeHdrActive).
+export function resolveOutput(s: HdrSettings, floatCtx: boolean, displayHdr: boolean, blocker: string | null = null, gamescopeHdr = false): { out: number; reason: string } {
     if (s.mode === 'off') return { out: OUT_OFF, reason: 'Off' }
     const native = s.signal === 'pq' ? OUT_PQ : OUT_SCRGB
     if (s.mode === 'pseudo') return { out: OUT_PSEUDO, reason: 'Pseudo-HDR (forced)' }
+    if (gamescopeHdr) return { out: OUT_GAMESCOPE, reason: `Steam Game Mode HDR: highlights up to ${gamescopeSdrWhite(s)} nits` }
     if (blocker) return { out: OUT_PSEUDO, reason: blocker }
     if (!canvasHdrSupported()) return { out: OUT_PSEUDO, reason: 'This Chromium build has no canvas HDR, using pseudo-HDR' }
     if (!floatCtx) return { out: OUT_PSEUDO, reason: 'No float output buffer, using pseudo-HDR' }
@@ -186,7 +230,7 @@ export const PATTERN = {
 
 // GLSL, appended to the compose shader. Input c is gamma-encoded SDR in 0..1.
 export const HDR_GLSL = `
-uniform int hdrOut;          // 0 off, 1 scRGB, 2 PQ, 3 pseudo
+uniform int hdrOut;          // 0 off, 1 scRGB, 2 PQ, 3 pseudo, 4 gamescope
 uniform float hdrPeak;       // linear gain at the top of the expansion
 uniform float hdrKnee;
 uniform float hdrBlack;
@@ -194,7 +238,7 @@ uniform float hdrLocal;
 uniform float hdrVib;
 uniform float hdrReserve;
 uniform float hdrPaper;      // native: nits for SDR white
-uniform float hdrOsWhite;    // scRGB: nits the compositor shows 1.0 at
+uniform float hdrOsWhite;    // scRGB: nits the compositor shows 1.0 at. gamescope: the SDR white W we set
 uniform float hdrDispPeak;   // native: display peak nits (roll-off target)
 uniform int hdrGamma22;
 uniform sampler2D hdrBlur;   // mipmapped luma for local contrast
@@ -230,8 +274,20 @@ float blurLuma(vec2 uv) {
     return s;
 }
 
+// Interleaved gradient noise in 0..1: dithers the 8-bit gamescope output so the darker
+// encoding of normal content doesn't band.
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
 // Encode absolute nits (BT.709 primaries) for the native outputs, no processing.
 vec3 nativeEncode(vec3 nits) {
+    if (hdrOut == 4) {
+        // gamescope shows code v at pow(v, 2.2) * W nits. +-0.5 LSB of dither keeps
+        // 0 at 0 and 1 at 255 after rounding.
+        vec3 v = pow(clamp(nits / hdrOsWhite, 0.0, 1.0), vec3(1.0 / 2.2));
+        return clamp(v + (ign(gl_FragCoord.xy) - 0.5) / 255.0, 0.0, 1.0);
+    }
     if (hdrOut == 2) {
         const mat3 TO2020 = mat3(0.6274, 0.0691, 0.0164, 0.3293, 0.9195, 0.0880, 0.0433, 0.0114, 0.8956);
         return pqEncode(max(TO2020 * nits, 0.0));
@@ -284,7 +340,7 @@ vec3 hdrProcess(vec3 c, vec2 uv) {
     // 4. highlight expansion
     lin *= 1.0 + (hdrPeak - 1.0) * w;
 
-    if (hdrOut == 1 || hdrOut == 2) return nativeEncode(rollOff(lin * hdrPaper));
+    if (hdrOut == 1 || hdrOut == 2 || hdrOut == 4) return nativeEncode(rollOff(lin * hdrPaper));
     // pseudo: paper white down to 1/reserve, then a soft shoulder that lands the
     // brightest possible value exactly on 1.0 (identity when there's nothing to fit)
     lin /= hdrReserve;
@@ -309,7 +365,7 @@ vec3 hdrPattern(vec2 p) {
     bool inTile = p.x >= X0 && p.x < X1 && inCol > GAP * 0.5 && inCol < colW - GAP * 0.5;
     float tx = (inCol - GAP * 0.5) / (colW - GAP); // 0..1 inside the tile
     vec2 none = vec2(-1.0);
-    bool native = hdrOut == 1 || hdrOut == 2;
+    bool native = hdrOut == 1 || hdrOut == 2 || hdrOut == 4;
 
     // row 1
     if (inTile && p.y >= ${PATTERN.peakRow[0]} && p.y < ${PATTERN.peakRow[1]}) {

@@ -13,7 +13,7 @@
 // FSR and HDR are independent: either can run on its own.
 import { upscalerProbe } from '../framepacing'
 import { pacerBridge } from '../framepacer'
-import { HdrSettings, DEFAULT_HDR, HDR_GLSL, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, wantsFloatOutput, resolveOutput, displayIsHdr, nativeHdrBlocker, clampHdr } from '../hdr/hdr'
+import { HdrSettings, DEFAULT_HDR, HDR_GLSL, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, OUT_GAMESCOPE, wantsFloatOutput, resolveOutput, displayIsHdr, nativeHdrBlocker, clampHdr, gamescopeHdrActive, gamescopeSdrWhite } from '../hdr/hdr'
 
 export interface UpscalerSettings {
     enabled: boolean
@@ -261,6 +261,11 @@ export class Upscaler {
     private mql: MediaQueryList | null = null
     // fixed for the process: the window system can't change without a restart
     private blocker: string | null = nativeHdrBlocker()
+    // Steam Game Mode: is gamescope's output HDR (re-read once a second, the user can
+    // toggle it in Steam), and the SDR content brightness we last asked gamescope for.
+    private gamescopeHdr = false
+    private gamescopeCheckedAt = -1e9
+    private sdrWhiteSent: number | null = null
     private onDisplayChange = () => { if (!pacerBridge.pacer) this.render() }
     private vbo: WebGLBuffer
     private srcTex: WebGLTexture
@@ -354,6 +359,7 @@ export class Upscaler {
     }
 
     destroy() {
+        this.syncSdrWhite(null)
         this.destroyed = true
         upscalerProbe.active = false
         upscalerProbe.gpuMs = null
@@ -462,7 +468,14 @@ export class Upscaler {
     // Which HDR output is in effect right now; also refreshes the HDR status fields.
     private resolveHdr(): number {
         const displayHdr = displayIsHdr()
-        const res = resolveOutput(this.hdr, this.floatCtx && !this.floatRefused, displayHdr, this.blocker)
+        if (this.blocker && this.hdr.mode !== 'off') {
+            const now = performance.now()
+            if (now - this.gamescopeCheckedAt > 1000) {
+                this.gamescopeCheckedAt = now
+                this.gamescopeHdr = gamescopeHdrActive()
+            }
+        }
+        const res = resolveOutput(this.hdr, this.floatCtx && !this.floatRefused, displayHdr, this.blocker, this.gamescopeHdr)
         this.status.displayHdr = displayHdr
         this.status.hdrReason = this.floatRefused && res.out === OUT_PSEUDO && this.hdr.mode !== 'pseudo'
             ? 'GPU refused the HDR buffer, using pseudo-HDR' : res.reason
@@ -486,7 +499,19 @@ export class Upscaler {
         return this.canvas.style.display !== 'none'
     }
 
+    // Game Mode HDR: gamescope's SDR white follows the settings while we draw with
+    // OUT_GAMESCOPE, and goes back to what it was otherwise.
+    private syncSdrWhite(nits: number | null) {
+        if (nits === this.sdrWhiteSent) return
+        this.sdrWhiteSent = nits
+        try {
+            const g = (window as any).Greenlight
+            if (g && typeof g.setGamescopeSdrWhite === 'function') g.setGamescopeSdrWhite(nits)
+        } catch { /* no bridge (tests, web UI) */ }
+    }
+
     private hide() {
+        this.syncSdrWhite(null)
         this.canvas.style.display = 'none'
         this.status.active = false
         this.status.hdrOut = OUT_OFF
@@ -645,7 +670,10 @@ export class Upscaler {
         gl.uniform4f(pp.loc.rect, rect[0], ch - rect[1] - rect[3], rect[2], rect[3])
         gl.uniform1f(pp.loc.split, fsr && this.settings.compare ? rect[0] + Math.floor(rect[2] / 2) : -1)
 
-        // HDR stage
+        // HDR stage. Game Mode HDR (OUT_GAMESCOPE) uses the native maths, with gamescope's
+        // SDR white W as both the encode reference and the roll-off target.
+        const gsWhite = out === OUT_GAMESCOPE ? gamescopeSdrWhite(h) : null
+        this.syncSdrWhite(gsWhite)
         gl.uniform1i(pp.loc.hdrOut, out)
         gl.uniform1f(pp.loc.hdrPeak, out === OUT_PSEUDO ? h.boost : h.peak)
         gl.uniform1f(pp.loc.hdrKnee, h.knee)
@@ -654,8 +682,8 @@ export class Upscaler {
         gl.uniform1f(pp.loc.hdrVib, h.vibrance)
         gl.uniform1f(pp.loc.hdrReserve, out === OUT_PSEUDO ? h.reserve : 1)
         gl.uniform1f(pp.loc.hdrPaper, h.paperWhite)
-        gl.uniform1f(pp.loc.hdrOsWhite, h.osSdrWhite)
-        gl.uniform1f(pp.loc.hdrDispPeak, h.displayPeak)
+        gl.uniform1f(pp.loc.hdrOsWhite, gsWhite ?? h.osSdrWhite)
+        gl.uniform1f(pp.loc.hdrDispPeak, gsWhite ?? h.displayPeak)
         gl.uniform1i(pp.loc.hdrShowPattern, h.testPattern ? 1 : 0)
         gl.uniform2f(pp.loc.canvasSize, cw, ch)
         gl.uniform1i(pp.loc.hdrGamma22, h.gamma22 ? 1 : 0)
