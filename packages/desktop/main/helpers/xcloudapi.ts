@@ -1,6 +1,6 @@
 import https from 'https'
 import Application from '../application'
-import { Address6 } from 'ip-address'
+import { buildRemoteCandidates, ConsoleServerDetails } from './remoteice'
 
 export interface playResult {
     sessionPath:string;
@@ -306,7 +306,13 @@ export default class xCloudApi {
         })
     }
 
-    sendIce(sessionId:string, ice:any){
+    // Remote Play: the console's public address(es) as seen by the Xbox servers.
+    // The xbox.com web player reads this to connect from outside the home network.
+    getConfiguration(sessionId:string){
+        return this.get('/v5/sessions/'+this._type+'/'+sessionId+'/configuration')
+    }
+
+    sendIce(sessionId:string, ice:any, configuration?:{ serverDetails?: ConsoleServerDetails }){
         return new Promise((resolve, reject) => {
             const postData = {
                 'messageType': 'iceCandidate',
@@ -318,33 +324,11 @@ export default class xCloudApi {
                 this.get('/v5/sessions/'+this._type+'/'+sessionId+'/ice').then((iceResult:exchangeResult) => {
                     const exchangeIce = JSON.parse(iceResult.exchangeResponse)
 
-                    const computedCandidates = []
+                    // Add the console's public addresses (from /configuration and from its
+                    // Teredo address) as extra candidates so it is reachable over the internet.
+                    const computedCandidates = buildRemoteCandidates(exchangeIce, configuration)
+                    console.log('xCloudApi - remote ICE candidates:', computedCandidates)
 
-                    // Find Teredo Address and extract remote ip
-                    for(const candidate in exchangeIce){
-                        const candidateAddress = exchangeIce[candidate].candidate.split(' ')
-                        
-                        if(candidateAddress.length > 4 && candidateAddress[4].substr(0, 4) === '2001'){
-                            const address = new Address6(candidateAddress[4])
-                            const teredo = address.inspectTeredo()
-
-                            computedCandidates.push({
-                                candidate: 'a=candidate:10 1 UDP 1 '+teredo.client4+' 9002 typ host ',
-                                messageType: 'iceCandidate',
-                                sdpMLineIndex: '0',
-                                sdpMid: '0',
-                            })
-                            computedCandidates.push({
-                                candidate: 'a=candidate:11 1 UDP 1 '+teredo.client4+' '+teredo.udpPort+' typ host ',
-                                messageType: 'iceCandidate',
-                                sdpMLineIndex: '0',
-                                sdpMid: '0',
-                            })
-                        }
-
-                        computedCandidates.push(exchangeIce[candidate])
-                    }
-                    
                     resolve(computedCandidates)
 
                 }).catch((error) => {

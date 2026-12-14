@@ -100,6 +100,9 @@ jobs:
       - name: Run HDR pipeline GPU tests (SwiftShader)
         run: yarn desktop test:hdr
 
+      - name: Run Remote Play ICE tests
+        run: yarn desktop test:remoteplay
+
 
   cachedeps:
     name: "Global: Generate cached sources"

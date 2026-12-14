@@ -25,6 +25,11 @@ interface stopStreamArgs {
 interface getPlayerStateArgs {
     sessionId: string;
 }
+interface logIceRouteArgs {
+    state: string;
+    summary: string;
+    route: any;
+}
 
 export default class IpcStreaming extends IpcBase {
 
@@ -63,6 +68,13 @@ export default class IpcStreaming extends IpcBase {
 
     sendChatSdp(args:sendSdpArgs){
         return this._streamManager.sendChatSdp(args.sessionId, args.sdp)
+    }
+
+    // Remote Play diagnostics: the network route WebRTC picked (see renderer/lib/iceroute.ts).
+    // Printed to stdout so it shows when Greenlight is started from a terminal.
+    logIceRoute(args:logIceRouteArgs){
+        console.log('[RemotePlay] ICE '+args.state+': '+args.summary, JSON.stringify(args.route))
+        return Promise.resolve({})
     }
 
     sendIce(args:sendIceArgs){
