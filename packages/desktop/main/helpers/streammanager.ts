@@ -1,5 +1,6 @@
-import Application from '../application'
-import xCloudApi, { playResult } from './xcloudapi'
+import type Application from '../application'
+import type xCloudApi from './xcloudapi'
+import type { playResult } from './xcloudapi'
 
 interface streamSession {
     id: string;
@@ -13,9 +14,16 @@ interface streamSession {
         code;
         message;
     };
-    // Remote Play: /configuration response (holds the console's public address)
-    configuration?: any;
-    configurationPromise?: Promise<any>;
+}
+
+// Remote Play: the /configuration response (holds the console's public address).
+// Kept out of streamSession on purpose: the session object is sent to the renderer
+// over IPC (getPlayerState / activeSessions), and a Promise can't be serialized.
+// Storing it there made every getPlayerState reply fail ("Failed to serialize
+// arguments") once the session was Provisioned, so no stream ever started.
+interface remotePlayConfiguration {
+    value?: any;
+    promise?: Promise<any>;
 }
 
 const CONFIGURATION_TIMEOUT_MS = 5000
@@ -25,6 +33,7 @@ export default class StreamManager {
     _application:Application
 
     _sessions = {}
+    _configurations:Record<string, remotePlayConfiguration> = {}
     
     constructor(application){
         this._application = application
@@ -78,6 +87,7 @@ export default class StreamManager {
             this.getApi(session.type).stopStream(sessionId).then((result) => {
                 console.log('Current sessions:', this._sessions)
                 delete this._sessions[sessionId]
+                delete this._configurations[sessionId]
                 console.log('new sessions:', this._sessions)
 
                 resolve(result)
@@ -129,25 +139,26 @@ export default class StreamManager {
         if(session === undefined || session.type !== 'home'){
             return Promise.resolve(undefined)
         }
-        if(session.configuration !== undefined){
-            return Promise.resolve(session.configuration)
+        const cached = this._configurations[sessionId] ?? (this._configurations[sessionId] = {})
+        if(cached.value !== undefined){
+            return Promise.resolve(cached.value)
         }
 
-        if(session.configurationPromise === undefined){
+        if(cached.promise === undefined){
             const request = this.getApi(session.type).getConfiguration(sessionId).then((configuration:any) => {
                 this._application.log('StreamManager', 'Remote Play configuration serverDetails:', JSON.stringify(configuration?.serverDetails))
-                session.configuration = configuration
+                cached.value = configuration
                 return configuration
             }).catch((error) => {
                 this._application.log('StreamManager', 'Failed to get Remote Play configuration:', JSON.stringify(error))
-                session.configurationPromise = undefined
+                cached.promise = undefined
                 return undefined
             })
             const timeout = new Promise((resolve) => setTimeout(() => resolve(undefined), CONFIGURATION_TIMEOUT_MS))
-            session.configurationPromise = Promise.race([request, timeout])
+            cached.promise = Promise.race([request, timeout])
         }
 
-        return session.configurationPromise
+        return cached.promise
     }
 
     sendIce(sessionId:string, ice:any){
@@ -252,6 +263,7 @@ export default class StreamManager {
                 if(error.status === 404){
                     this._application.log('StreamManager', 'Session not found on server. Removing session...')
                     delete this._sessions[sessionId]
+                    delete this._configurations[sessionId]
                 } else {
                     this.monitorSession(sessionId)
                 }
