@@ -22,6 +22,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="2.5.2" date="2026-12-21">
+     <description>
+        <ul>
+          <li>Remote Play over the internet: uses the console's public address, like the web player</li>
+          <li>Real HDR highlights in Steam Game Mode when HDR is on in Steam's display settings</li>
+          <li>HDR fixes: no more fake native HDR where the window can't be HDR, a usable Display peak slider, and VA-API no longer turns off other Chromium features</li>
+        </ul>
+     </description>
+    </release>
     <release version="2.5.1" date="2026-12-08">
      <description>
         <ul>
