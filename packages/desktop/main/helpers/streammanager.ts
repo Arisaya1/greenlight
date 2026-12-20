@@ -13,7 +13,12 @@ interface streamSession {
         code;
         message;
     };
+    // Remote Play: /configuration response (holds the console's public address)
+    configuration?: any;
+    configurationPromise?: Promise<any>;
 }
+
+const CONFIGURATION_TIMEOUT_MS = 5000
 
 export default class StreamManager {
 
@@ -116,6 +121,35 @@ export default class StreamManager {
         })
     }
 
+    // Fetch (once) the Remote Play configuration for a home session. This is what the
+    // xbox.com web player uses to learn the console's public IP/port. Never rejects:
+    // on error or timeout it resolves undefined and we fall back to the old behaviour.
+    getConfiguration(sessionId:string):Promise<any> {
+        const session = this.getSession(sessionId)
+        if(session === undefined || session.type !== 'home'){
+            return Promise.resolve(undefined)
+        }
+        if(session.configuration !== undefined){
+            return Promise.resolve(session.configuration)
+        }
+
+        if(session.configurationPromise === undefined){
+            const request = this.getApi(session.type).getConfiguration(sessionId).then((configuration:any) => {
+                this._application.log('StreamManager', 'Remote Play configuration serverDetails:', JSON.stringify(configuration?.serverDetails))
+                session.configuration = configuration
+                return configuration
+            }).catch((error) => {
+                this._application.log('StreamManager', 'Failed to get Remote Play configuration:', JSON.stringify(error))
+                session.configurationPromise = undefined
+                return undefined
+            })
+            const timeout = new Promise((resolve) => setTimeout(() => resolve(undefined), CONFIGURATION_TIMEOUT_MS))
+            session.configurationPromise = Promise.race([request, timeout])
+        }
+
+        return session.configurationPromise
+    }
+
     sendIce(sessionId:string, ice:any){
         return new Promise((resolve, reject) => {
             const session = this.getSession(sessionId)
@@ -124,7 +158,9 @@ export default class StreamManager {
                 return
             }
 
-            this.getApi(session.type).sendIce(sessionId, ice).then((result) => {
+            this.getConfiguration(sessionId).then((configuration) => {
+                return this.getApi(session.type).sendIce(sessionId, ice, configuration)
+            }).then((result) => {
 
                 resolve(result)
             }).catch((error) => {
@@ -165,6 +201,9 @@ export default class StreamManager {
 
                 if(result.state === 'Provisioned'){
                     this.getSession(sessionId).playerState = 'started'
+
+                    // Prefetch the console's public address for Remote Play
+                    this.getConfiguration(sessionId)
 
                 } else if(result.state === 'Provisioning'){
                     // Lets loop again

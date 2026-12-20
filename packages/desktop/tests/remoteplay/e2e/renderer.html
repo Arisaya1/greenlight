@@ -1,0 +1,58 @@
+<!doctype html>
+<html><body><script>
+// Plays the Greenlight client: same steps as renderer/pages/stream/[serverid].tsx,
+// in the same Chromium WebRTC engine (this runs inside Electron).
+const { ipcRenderer } = require('electron')
+
+ipcRenderer.on('run', async (_e, { scenario, tmp }) => {
+    const log = (...a) => ipcRenderer.send('log', scenario, a.map(String).join(' '))
+    // Same ICE servers as xbox-xcloud-player 0.2.11 Library.js (unreachable from the
+    // test sandbox, which is fine: they only add srflx candidates).
+    const pc = new RTCPeerConnection({ iceServers: [] })
+    const local = []
+    pc.addEventListener('icecandidate', (e) => { if(e.candidate){ local.push(e.candidate.toJSON()) } })
+    const dc = pc.createDataChannel('input', { ordered: true, protocol: '1.0' })
+    let opened = false
+    dc.onopen = () => { opened = true }
+
+    const offer = await pc.createOffer()
+    await pc.setLocalDescription(offer)
+    const answer = await ipcRenderer.invoke('sdp', scenario, offer.sdp)
+    await pc.setRemoteDescription({ type: 'answer', sdp: answer })
+
+    // Wait for local gathering (PR #8 behaviour), then do the one-shot /ice exchange.
+    await new Promise((r) => {
+        if(pc.iceGatheringState === 'complete'){ return r() }
+        const t = setTimeout(r, 3000)
+        pc.addEventListener('icegatheringstatechange', () => { if(pc.iceGatheringState === 'complete'){ clearTimeout(t); r() } })
+    })
+    const remote = await ipcRenderer.invoke('ice', scenario, local)
+
+    // xPlayer.setIceCandidates(): end-of-candidates becomes ''.
+    for(const c of remote){
+        const candidate = c.candidate === 'a=end-of-candidates' ? '' : c.candidate
+        try { await pc.addIceCandidate({ candidate, sdpMid: c.sdpMid, sdpMLineIndex: Number(c.sdpMLineIndex) }) }
+        catch(err){ log('addIceCandidate failed', candidate, err.message) }
+    }
+
+    const deadline = Date.now() + 10000
+    while(Date.now() < deadline && !opened && pc.iceConnectionState !== 'failed'){
+        await new Promise(r => setTimeout(r, 100))
+    }
+
+    // Same code Greenlight now logs with (renderer/lib/iceroute.ts)
+    const { selectedIceRoute } = await import('file://' + tmp + '/iceroute.mjs')
+    const route = selectedIceRoute(await pc.getStats())
+    const selected = route.remote ? (route.remote.address ?? '') + ' ' + route.remote.port + ' ' + route.remote.candidateType : null
+
+    ipcRenderer.send('result', scenario, {
+        connected: opened,
+        iceConnectionState: pc.iceConnectionState,
+        remoteCandidates: remote.map(c => c.candidate),
+        selectedRemote: selected,
+        route: route.summary,
+    })
+    pc.close()
+})
+ipcRenderer.send('ready')
+</script></body></html>

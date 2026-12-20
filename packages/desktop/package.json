@@ -17,6 +17,7 @@
     "test": "echo \"Error: no test specified\" && exit 0",
     "test:hdr": "xvfb-maybe -- node tests/hdr/run.mjs",
     "test:gamescope": "node --test tests/gamescope/gamescope.test.mjs",
+    "test:remoteplay": "node --experimental-strip-types --no-warnings --test tests/remoteplay/remoteice.test.ts tests/remoteplay/iceroute.test.ts tests/remoteplay/remoteplay.e2e.test.mjs",
     "test:disabled": "CI=true nextron build --no-pack && CI=true xvfb-maybe -- playwright test -c playwright.config.ts",
     "test-serve": "npx http-server app/ -p 3000",
     "postinstall": "electron-builder install-app-deps",
@@ -64,7 +65,8 @@
     "node-loader": "^2.1.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "werift": "^0.29.4"
   },
   "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e"
 }

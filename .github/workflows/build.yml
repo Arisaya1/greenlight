@@ -103,6 +103,11 @@ jobs:
       - name: Run Steam Game Mode HDR tests (X11 client against Xvfb)
         run: yarn desktop test:gamescope
 
+      # Both PR #7 (gamescope HDR) and PR #8 (Remote Play ICE) appended a test step here;
+      # they are independent suites, so keep both steps.
+      - name: Run Remote Play ICE tests
+        run: yarn desktop test:remoteplay
+
 
   cachedeps:
     name: "Global: Generate cached sources"
