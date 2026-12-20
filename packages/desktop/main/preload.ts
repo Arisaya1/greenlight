@@ -72,6 +72,29 @@ export const Preload = {
         return pkg.version
     },
 
+    // Steam Game Mode: gamescope's HDR state, polled by the main process. null elsewhere.
+    getGamescopeHdr(){
+        try {
+            return ipcRenderer.sendSync('greenlight-gamescope-hdr') as { available: boolean; outputHdr: boolean; supportsHdr: boolean; sdrWhite: number | null } | null
+        } catch {
+            return null
+        }
+    },
+
+    // Ask gamescope to show SDR white at this many nits (Game Mode HDR), null to restore.
+    setGamescopeSdrWhite(nits: number | null){
+        ipcRenderer.send('greenlight-gamescope-sdr-white', nits)
+    },
+
+    // Window-system facts for the HDR panel: whether this window can be HDR at all.
+    getDisplayInfo(){
+        try {
+            return ipcRenderer.sendSync('greenlight-display-info') as { platform: string; session: string; nativeHdrBlocker: string | null }
+        } catch {
+            return null
+        }
+    },
+
     isWebUI(){
         return false
     },
