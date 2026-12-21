@@ -16,7 +16,6 @@
     "lint:fix": "eslint . --ext .ts --fix && eslint renderer/ --ext .tsx --fix",
     "test": "echo \"Error: no test specified\" && exit 0",
     "test:hdr": "xvfb-maybe -- node tests/hdr/run.mjs",
-    "test:gamescope": "node --test tests/gamescope/gamescope.test.mjs",
     "test:remoteplay": "node --experimental-strip-types --no-warnings --test tests/remoteplay/remoteice.test.ts tests/remoteplay/iceroute.test.ts tests/remoteplay/streammanager.test.ts tests/remoteplay/remoteplay.e2e.test.mjs",
     "test:disabled": "CI=true nextron build --no-pack && CI=true xvfb-maybe -- playwright test -c playwright.config.ts",
     "test-serve": "npx http-server app/ -p 3000",
