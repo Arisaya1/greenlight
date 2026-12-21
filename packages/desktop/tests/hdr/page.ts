@@ -1,7 +1,7 @@
 // GPU tests for the HDR stage of the stream pipeline. Bundled by run.mjs and run
 // in a real Electron renderer (CanvasHDR on), reading back the drawn pixels.
 import { Upscaler, DEFAULT_SETTINGS } from '../../renderer/lib/upscaler/upscaler'
-import { DEFAULT_HDR, NEUTRAL_HDR, HdrSettings, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, OUT_GAMESCOPE, clampHdr, resolveOutput, highlightNits, peakForDisplay, gamescopeEncode, gamescopeSdrWhite } from '../../renderer/lib/hdr/hdr'
+import { DEFAULT_HDR, NEUTRAL_HDR, HdrSettings, OUT_OFF, OUT_SCRGB, OUT_PQ, OUT_PSEUDO, clampHdr } from '../../renderer/lib/hdr/hdr'
 
 const W = 256, H = 64
 type Px = Float32Array | Uint8Array
@@ -265,62 +265,6 @@ async function run() {
     {
         const c = clampHdr({ ...DEFAULT_HDR, peak: 99, knee: -1, mode: 'bogus' as any, vibrance: NaN })
         check('clampHdr bounds values', c.peak === 10 && c.knee === 0.3 && c.mode === 'off' && c.vibrance === DEFAULT_HDR.vibrance)
-    }
-
-    // 10b. a window that can't be HDR (Steam Game Mode, X11): never write native values
-    {
-        const blocker = 'Steam Game Mode: test'
-        const forced = resolveOutput({ ...DEFAULT_HDR, mode: 'native' }, true, true, blocker)
-        const auto = resolveOutput({ ...DEFAULT_HDR, mode: 'auto' }, true, true, blocker)
-        const pseudo = resolveOutput({ ...DEFAULT_HDR, mode: 'pseudo' }, true, true, blocker)
-        check('blocker: forced native falls back to pseudo', forced.out === OUT_PSEUDO && forced.reason === blocker, forced.reason)
-        check('blocker: auto on an HDR display still pseudo', auto.out === OUT_PSEUDO)
-        check('blocker: pseudo and off unchanged', pseudo.out === OUT_PSEUDO && resolveOutput({ ...DEFAULT_HDR, mode: 'off' }, true, true, blocker).out === OUT_OFF)
-        const free = resolveOutput({ ...DEFAULT_HDR, mode: 'native' }, true, false, null)
-        check('no blocker: forced native still native', free.out === OUT_SCRGB, free.reason)
-        // Display peak: "use full display peak" lands the brightest highlight on it
-        const s = { ...DEFAULT_HDR, paperWhite: 200, displayPeak: 1000 }
-        const p = peakForDisplay(s)
-        check('peakForDisplay: highlights reach the display peak', p === 5 && highlightNits({ ...s, peak: p }) === 1000, `${p}x`)
-        check('peakForDisplay: clamped to 1..10', peakForDisplay({ ...s, displayPeak: 4000, paperWhite: 80 }) === 10 && peakForDisplay({ ...s, displayPeak: 200, paperWhite: 400 }) === 1)
-    }
-
-    // 10c. Steam Game Mode with HDR on: SDR window, gamescope's SDR white raised to W.
-    // Pretend to be the preload bridge: a gamescope blocker, HDR output on, and record
-    // the SDR white the pipeline asks for.
-    {
-        const g = window as any
-        const saved = g.Greenlight
-        const asked: (number | null)[] = []
-        g.Greenlight = {
-            getDisplayInfo: () => ({ platform: 'linux', session: 'gamescope', nativeHdrBlocker: 'Steam Game Mode with HDR off' }),
-            getGamescopeHdr: () => ({ available: true, outputHdr: true, supportsHdr: true, sdrWhite: null }),
-            setGamescopeSdrWhite: (n: number | null) => asked.push(n),
-        }
-        const hdr = { mode: 'auto' as const, paperWhite: 200, peak: 4, displayPeak: 1000, localContrast: 0, vibrance: 1, blackCrush: 0, knee: 0.7 }
-        const u = make(hdr)
-        u.render()
-        const px = read(u, false)
-        const g8 = greyRow(px)
-        const Wn = gamescopeSdrWhite({ ...DEFAULT_HDR, ...hdr })
-        check('gamescope: output mode and 8-bit buffer', u.status.hdrOut === OUT_GAMESCOPE && (gl0(u).drawingBufferFormat ?? gl0(u).RGBA8) === gl0(u).RGBA8, u.status.hdrReason)
-        check('gamescope: asked gamescope for W = 800 nits', Wn === 800 && asked[asked.length - 1] === 800, asked.join(','))
-        check('gamescope: white reaches W (255)', g8[255] === 1, (g8[255] * 255).toFixed(1))
-        check('gamescope: black stays 0', g8[0] === 0)
-        const midExpected = gamescopeEncode(Math.pow(128 / 255, 2.2) * 200, 800)
-        check('gamescope: mid grey lands at paper-white scale (±1/255 with dither)', Math.abs(g8[128] - midExpected) <= 1.01 / 255, `${(g8[128] * 255).toFixed(1)} vs ${(midExpected * 255).toFixed(1)}`)
-        check('gamescope: monotonic', monotonic(g8, 1.5 / 255))
-        // HDR turned off in Steam: back to pseudo and gamescope's own value
-        g.Greenlight.getGamescopeHdr = () => ({ available: true, outputHdr: false, supportsHdr: true, sdrWhite: 800 })
-        ;(u as any).gamescopeCheckedAt = -1e9
-        u.render()
-        check('gamescope: HDR off in Steam -> pseudo, SDR white restored', u.status.hdrOut === OUT_PSEUDO && asked[asked.length - 1] === null, asked.join(','))
-        g.Greenlight.getGamescopeHdr = () => ({ available: true, outputHdr: true, supportsHdr: true, sdrWhite: null })
-        ;(u as any).gamescopeCheckedAt = -1e9
-        u.render()
-        u.destroy()
-        check('gamescope: destroy restores SDR white', asked[asked.length - 1] === null, asked.join(','))
-        g.Greenlight = saved
     }
 
     // 11. upscaler + HDR together (FSR), and upscaler alone still works

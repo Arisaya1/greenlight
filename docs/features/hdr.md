@@ -52,26 +52,7 @@ If the driver refuses the float buffer, the pipeline notices, logs it, and stays
 
 The Flatpak manifest now grants `--socket=wayland` for this. To keep everyone else exactly where they were, the Flatpak launcher (`run.sh`) passes `--ozone-platform=x11` unless the option is on (and never in Game Mode, where `XDG_CURRENT_DESKTOP=gamescope`). This has to happen in the launcher: Electron picks the display backend before the app's JavaScript runs, so `app.commandLine.appendSwitch('ozone-platform', …)` only reaches the child processes. The browser process then lands on Wayland while the GPU process uses X11, and no window appears. That's also why the manifest uses `--socket=x11` rather than `--socket=fallback-x11`: next to a Wayland socket, `fallback-x11` withholds X11 on Wayland sessions, which would leave the forced X11 backend with no display.
 
-**Steam Game Mode (gamescope, Bazzite handhelds, Steam Deck): Game Mode HDR.** Greenlight runs on Xwayland there, and Chromium can't present the HDR10 Vulkan swapchain that Proton games use to put HDR content on screen. But it doesn't need to. When HDR is on in Steam › Settings › Display (Steam Deck OLED, HDR TVs), gamescope drives the panel in HDR10 the whole time and composites SDR windows into it: an SDR value `v` is shown at `pow(v, 2.2) × W` nits, where `W` is gamescope's SDR content brightness (`GAMESCOPE_SDR_ON_HDR_CONTENT_BRIGHTNESS` on the Xwayland root window, 203 nits by default).
-
-So Greenlight raises `W` while the stream is on and encodes the picture against it:
-
-- `W` = the brightest highlight (Highlight peak × Paper white), capped by Display peak. With the defaults (203 × 4) that's 812 nits.
-- Each pixel is worked out in absolute nits exactly like native HDR (paper white, highlight expansion, roll-off into `W`), then written as `pow(nits / W, 1/2.2)`. Normal content lands at paper white, and highlights really reach `W`.
-- The 8-bit window loses about one bit for normal content at 4× headroom (137 codes up to paper white instead of 256). The shader adds ±½ LSB of interleaved-gradient-noise dither, which keeps 0 at 0 and 1 at 255 and hides the banding.
-- `main/gamescope.ts` is a tiny X11 client (no dependencies): it polls `GAMESCOPE_HDR_OUTPUT_FEEDBACK` (is gamescope's output HDR right now) and `GAMESCOPE_DISPLAY_SUPPORTS_HDR`, sets `W`, and puts back the value that was there before: it looks on the other Xwayland roots first (Steam sets its own value on its display), then gamescope's `--hdr-sdr-content-nits`, then 203. It restores when you leave the stream, switch HDR off, close the pipeline, or quit.
-- Auto (and forced Native) pick Game Mode HDR when gamescope's output is HDR, and pseudo-HDR when it isn't. Turning HDR on or off in Steam switches within about a second.
-- Highlight peak, Display peak and Paper white work as in native HDR. The calibration pattern's peak row works too: tiles above `W` clip by design, so set Display peak to 1000 first, then lower it to the brightest tile whose square you can still see.
-
-Side effect: gamescope's SDR content brightness is global, so the Steam overlay and Quick Access menu are as bright as `W` while a stream is on. Lower Display peak if that bothers you.
-
-Why not gamescope's own inverse tone mapping? gamescope has `--hdr-itm-enabled` and a `GAMESCOPE_HDR_ITM_ENABLE` atom for exactly this, but since gamescope 3.12 the flag never reaches the shader (no call passes `itm_enable` to `pipeline()`; [gamescope issue 2569](https://github.com/ValveSoftware/gamescope/issues/2569)), so it does nothing. That's also why people on Reddit and in gamescope issues report ITM "not working".
-
-On SDR panels (MSI Claw, Steam Deck LCD), or with HDR off in Steam, there is no headroom to use, so Auto stays on pseudo-HDR.
-
-**Display peak** now shows whether it's limiting anything ("not limiting" when the brightest highlight, Highlight peak × Paper white, is below 75% of it), and **Use full display peak** sets Highlight peak so the brightest highlight lands exactly on the display peak, like the peak-brightness setting in a game's HDR menu.
-
-**Feature switches:** `--enable-features` is a single Chromium switch, and a second `appendSwitch('enable-features', …)` replaces the first. The VA-API option used to wipe out the Wayland colour-management feature (and the Flatpak launcher's own `--enable-features`). All features are now merged into one value (`applyEnableFeatures()`).
+**Steam Deck Game Mode:** gamescope runs apps through Xwayland. There's no HDR path for a Chromium app there, so Auto uses pseudo-HDR. That works well on the OLED Deck.
 
 ## Pseudo-HDR: as close as an SDR screen allows
 

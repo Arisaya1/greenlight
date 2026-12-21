@@ -26,8 +26,7 @@
      <description>
         <ul>
           <li>Remote Play over the internet: uses the console's public address, like the web player</li>
-          <li>Real HDR highlights in Steam Game Mode when HDR is on in Steam's display settings</li>
-          <li>HDR fixes: no more fake native HDR where the window can't be HDR, a usable Display peak slider, and VA-API no longer turns off other Chromium features</li>
+          <li>Fix: Remote Play no longer hangs on "getting your stream ready"</li>
         </ul>
      </description>
     </release>
