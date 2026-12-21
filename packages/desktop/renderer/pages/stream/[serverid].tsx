@@ -116,11 +116,15 @@ function Stream() {
                             })
                         }
 
+                        // Remote Play diagnostics: readable candidate lists (the log file only shows [object])
+                        console.log('[RemotePlay] local ICE candidates ('+candidates.length+'):\n'+candidates.map(c => c.candidate).join('\n'))
+
                         Ipc.send('streaming', 'sendIce', {
                             sessionId: sessionId,
                             ice: candidates,
                         }).then((iceResult:any) => {
-                            console.log(iceResult)
+                            const remote = Array.isArray(iceResult) ? iceResult : []
+                            console.log('[RemotePlay] remote ICE candidates ('+remote.length+'):\n'+remote.map((c:any) => c.candidate).join('\n'))
                             xPlayer.setIceCandidates(iceResult)
 
                             // All done. Waiting for the event 'connectionstate' to be triggered

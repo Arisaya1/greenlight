@@ -1,7 +1,7 @@
 // Unit tests for renderer/lib/iceroute.ts (the Remote Play route logger).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { addressKind, describeRoute, selectedIceRoute } from '../../renderer/lib/iceroute.ts'
+import { addressKind, describeCandidatePairs, describeRoute, selectedIceRoute } from '../../renderer/lib/iceroute.ts'
 
 function stats(reports: any[]){ return new Map(reports.map(r => [r.id, r])) }
 
@@ -42,4 +42,21 @@ test('relay wins the description', () => {
 
 test('no pair', () => {
     assert.equal(selectedIceRoute(stats([{ id: 'T1', type: 'transport' }])).summary, 'no selected candidate pair')
+})
+
+test('describeCandidatePairs lists every pair with its state and check counts', () => {
+    const reports = [
+        { id: 'L1', type: 'local-candidate', candidateType: 'srflx', address: '100.72.1.5', port: 40000, protocol: 'udp' },
+        { id: 'R1', type: 'remote-candidate', candidateType: 'host', address: '203.0.113.7', port: 9002, protocol: 'udp' },
+        { id: 'L2', type: 'local-candidate', candidateType: 'host', address: '2001:db8::5', port: 40001, protocol: 'udp' },
+        { id: 'R2', type: 'remote-candidate', candidateType: 'host', address: '2001:db8:1::50', port: 9002, protocol: 'udp' },
+        { id: 'P1', type: 'candidate-pair', localCandidateId: 'L1', remoteCandidateId: 'R1', state: 'failed', requestsSent: 12, responsesReceived: 0 },
+        { id: 'P2', type: 'candidate-pair', localCandidateId: 'L2', remoteCandidateId: 'R2', state: 'in-progress', requestsSent: 3 },
+    ]
+    const lines = describeCandidatePairs({ forEach: (cb) => reports.forEach(cb) })
+    assert.deepEqual(lines, [
+        'srflx 100.72.1.5:40000 (cgnat-ipv4) -> host 203.0.113.7:9002 (public-ipv4) failed (sent 12, received 0)',
+        'host 2001:db8::5:40001 (ipv6) -> host 2001:db8:1::50:9002 (ipv6) in-progress (sent 3, received 0)',
+    ])
+    assert.deepEqual(describeCandidatePairs({ forEach: () => {} }), [])
 })

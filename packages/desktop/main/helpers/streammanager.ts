@@ -146,15 +146,19 @@ export default class StreamManager {
 
         if(cached.promise === undefined){
             const request = this.getApi(session.type).getConfiguration(sessionId).then((configuration:any) => {
-                this._application.log('StreamManager', 'Remote Play configuration serverDetails:', JSON.stringify(configuration?.serverDetails))
+                // console.log as well as the debug logger, which is silent unless DEBUG is set
+                console.log('StreamManager - Remote Play configuration serverDetails:', JSON.stringify(configuration?.serverDetails))
                 cached.value = configuration
                 return configuration
             }).catch((error) => {
-                this._application.log('StreamManager', 'Failed to get Remote Play configuration:', JSON.stringify(error))
+                console.log('StreamManager - Failed to get Remote Play configuration:', JSON.stringify(error))
                 cached.promise = undefined
                 return undefined
             })
-            const timeout = new Promise((resolve) => setTimeout(() => resolve(undefined), CONFIGURATION_TIMEOUT_MS))
+            const timeout = new Promise((resolve) => setTimeout(() => {
+                if(cached.value === undefined){ console.log('StreamManager - Remote Play configuration: no answer within '+CONFIGURATION_TIMEOUT_MS+' ms, continuing without it') }
+                resolve(undefined)
+            }, CONFIGURATION_TIMEOUT_MS))
             cached.promise = Promise.race([request, timeout])
         }
 

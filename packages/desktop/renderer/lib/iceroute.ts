@@ -80,6 +80,25 @@ export function describeRoute(local?: IceEndpoint, remote?: IceEndpoint): string
     }
 }
 
+/**
+ * One line per candidate pair WebRTC tried: "local -> remote state (requests sent / responses received)".
+ * Used when no pair was selected, to see how far each path got (e.g. no IPv6 on a phone hotspot,
+ * or STUN checks sent but never answered through a NAT).
+ */
+export function describeCandidatePairs(stats: { forEach: (cb: (report: any) => void) => void }): string[] {
+    const byId = new Map<string, any>()
+    stats.forEach((r: any) => byId.set(r.id, r))
+    const fmt = (e?: IceEndpoint) => e ? `${e.candidateType ?? '?'} ${e.address ?? '?'}:${e.port ?? '?'} (${addressKind(e.address)})` : '?'
+    const lines: string[] = []
+    byId.forEach((r) => {
+        if(r.type !== 'candidate-pair'){ return }
+        const local = endpoint(byId.get(r.localCandidateId))
+        const remote = endpoint(byId.get(r.remoteCandidateId))
+        lines.push(`${fmt(local)} -> ${fmt(remote)} ${r.state} (sent ${r.requestsSent ?? 0}, received ${r.responsesReceived ?? 0})`)
+    })
+    return lines
+}
+
 /** Log the route once the connection settles. Safe to call with an undefined pc. */
 export function watchIceRoute(pc: RTCPeerConnection | undefined, log: (message: string, route: IceRoute, state: string) => void = (m, r) => console.log(m, r)){
     if(pc === undefined){ return }
@@ -87,10 +106,15 @@ export function watchIceRoute(pc: RTCPeerConnection | undefined, log: (message: 
         pc.getStats().then((stats) => {
             const route = selectedIceRoute(stats as any)
             log('[RemotePlay] ICE '+state+': '+route.summary, route, state)
+            if(state !== 'connected'){
+                const pairs = describeCandidatePairs(stats as any)
+                console.log('[RemotePlay] candidate pairs tried ('+pairs.length+'):\n'+(pairs.join('\n') || 'none'))
+            }
         }).catch(() => { /* stats not available */ })
     }
     pc.addEventListener('iceconnectionstatechange', () => {
-        if(pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'failed'){
+        // Chromium reports a failed connection as 'disconnected' (crbug/957487), so log that too.
+        if(pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected'){
             report(pc.iceConnectionState)
         }
     })
